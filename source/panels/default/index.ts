@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'fs-extra';
 import { join } from 'path';
-import { createApp, App, defineComponent, ref, computed, onMounted, watch } from 'vue';
+import { createApp, App, defineComponent, ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { EXTENSION_NAME } from '../../constants';
 import { enDict, zhDict, viDict } from '../../utils/i18n';
 
@@ -42,9 +42,19 @@ export interface TestModalState {
 // Server settings interface
 interface ServerSettings {
     port: number;
+    projectId: string;
     autoStart: boolean;
     debugLog: boolean;
     maxConnections: number;
+}
+
+interface RosterEditorItem {
+    projectId: string;
+    projectPath: string;
+    engineVersion: string;
+    toolCount: number;
+    pid: number;
+    activeScene?: string;
 }
 
 function parseToolProperties(inputSchema: any): ToolPropertyDef[] {
@@ -251,15 +261,25 @@ module.exports = Editor.Panel.define({
                     // ==================== Reactive State ====================
                     const activeTab = ref('server');
                     const serverRunning = ref(false);
+                    const serverConnecting = ref(false);
                     const connectedClients = ref(0);
                     const httpUrl = ref('');
+                    const scopedUrl = ref('');
+                    const assignedProjectId = ref('');
+                    const currentProjectPath = ref('');
+                    const hubPid = ref(0);
+                    const connectedEditors = ref<RosterEditorItem[]>([]);
+                    const lastHubError = ref<string | null>(null);
                     const isProcessing = ref(false);
+                    const isRestartingHub = ref(false);
                     const copySuccess = ref(false);
+                    const copyScopedSuccess = ref(false);
                     const pingStatus = ref<string | null>(null);
                     const searchQuery = ref('');
 
                     const settings = ref<ServerSettings>({
                         port: 3121,
+                        projectId: '',
                         autoStart: false,
                         debugLog: false,
                         maxConnections: 10
@@ -302,11 +322,12 @@ module.exports = Editor.Panel.define({
                         if (isProcessing.value) return;
                         isProcessing.value = true;
                         try {
-                            if (serverRunning.value) {
+                            if (serverRunning.value || serverConnecting.value) {
                                 await Editor.Message.request(EXTENSION_NAME, 'stop-server');
                             } else {
                                 const currentSettings = {
                                     port: settings.value.port,
+                                    projectId: settings.value.projectId,
                                     autoStart: settings.value.autoStart,
                                     enableDebugLog: settings.value.debugLog,
                                     maxConnections: settings.value.maxConnections
@@ -314,11 +335,24 @@ module.exports = Editor.Panel.define({
                                 await Editor.Message.request(EXTENSION_NAME, 'update-settings', currentSettings);
                                 await Editor.Message.request(EXTENSION_NAME, 'start-server');
                             }
-                            console.log('[Vue App] Server toggled');
+                            console.log('[Vue App] Hub connection toggled');
                         } catch (error) {
-                            console.error('[Vue App] Failed to toggle server:', error);
+                            console.error('[Vue App] Failed to toggle Hub connection:', error);
                         } finally {
                             isProcessing.value = false;
+                        }
+                    };
+
+                    const restartHub = async () => {
+                        if (isRestartingHub.value) return;
+                        isRestartingHub.value = true;
+                        try {
+                            await Editor.Message.request(EXTENSION_NAME, 'restart-hub');
+                            console.log('[Vue App] Hub daemon restarted');
+                        } catch (error) {
+                            console.error('[Vue App] Failed to restart Hub daemon:', error);
+                        } finally {
+                            isRestartingHub.value = false;
                         }
                     };
 
@@ -329,7 +363,8 @@ module.exports = Editor.Panel.define({
                             const res = await fetch(`http://127.0.0.1:${port}/health`);
                             if (res.ok) {
                                 const data = await res.json();
-                                pingStatus.value = `Online (${data.intentTools || data.tools || 16} Intent APIs · 100% Operational)`;
+                                const edCount = data.connectedEditorCount ?? 1;
+                                pingStatus.value = `Hub Online (PID ${data.hubPid || '?'} · ${edCount} Editor${edCount === 1 ? '' : 's'} · ${data.intentTools || data.tools || 16} APIs)`;
                             } else {
                                 pingStatus.value = `HTTP ${res.status}`;
                             }
@@ -345,8 +380,9 @@ module.exports = Editor.Panel.define({
                         try {
                             const settingsData = {
                                 port: settings.value.port,
+                                projectId: settings.value.projectId,
                                 autoStart: settings.value.autoStart,
-                                debugLog: settings.value.debugLog,
+                                enableDebugLog: settings.value.debugLog,
                                 maxConnections: settings.value.maxConnections
                             };
                             
@@ -366,6 +402,17 @@ module.exports = Editor.Panel.define({
                             setTimeout(() => { copySuccess.value = false; }, 2000);
                         } catch (error) {
                             console.error('[Vue App] Failed to copy URL:', error);
+                        }
+                    };
+
+                    const copyScopedUrl = async () => {
+                        try {
+                            const target = scopedUrl.value || httpUrl.value || `http://127.0.0.1:${settings.value.port}/mcp`;
+                            await navigator.clipboard.writeText(target);
+                            copyScopedSuccess.value = true;
+                            setTimeout(() => { copyScopedSuccess.value = false; }, 2000);
+                        } catch (error) {
+                            console.error('[Vue App] Failed to copy scoped URL:', error);
                         }
                     };
                     
@@ -480,6 +527,22 @@ module.exports = Editor.Panel.define({
                         settingsChanged.value = true;
                     }, { deep: true });
 
+                    let statusPollTimer: ReturnType<typeof setInterval> | null = null;
+
+                    const applyServerStatus = (result: any) => {
+                        if (!result) return;
+                        serverRunning.value = Boolean(result.running);
+                        serverConnecting.value = Boolean(result.connecting);
+                        connectedClients.value = result.clients || (Array.isArray(result.connectedEditors) ? result.connectedEditors.length : 0);
+                        hubPid.value = result.hubPid || 0;
+                        assignedProjectId.value = result.projectId || '';
+                        currentProjectPath.value = result.projectPath || '';
+                        connectedEditors.value = Array.isArray(result.connectedEditors) ? result.connectedEditors : [];
+                        lastHubError.value = result.lastError || null;
+                        httpUrl.value = result.running ? (result.baseUrl || `http://127.0.0.1:${result.port}/mcp`) : '';
+                        scopedUrl.value = result.running ? (result.scopedUrl || httpUrl.value) : '';
+                    };
+
                     onMounted(async () => {
                         await loadToolManagerState();
                         
@@ -488,29 +551,35 @@ module.exports = Editor.Panel.define({
                             if (serverStatus && serverStatus.settings) {
                                 settings.value = {
                                     port: serverStatus.settings.port || 3121,
+                                    projectId: serverStatus.settings.projectId || '',
                                     autoStart: serverStatus.settings.autoStart || false,
                                     debugLog: serverStatus.settings.enableDebugLog || false,
                                     maxConnections: serverStatus.settings.maxConnections || 10
                                 };
+                                settingsChanged.value = false;
                             } else if (serverStatus && serverStatus.port) {
                                 settings.value.port = serverStatus.port;
                             }
+                            applyServerStatus(serverStatus);
                         } catch (error) {
                             console.error('[Vue App] Failed to get server status:', error);
                         }
                         
-                        setInterval(async () => {
+                        statusPollTimer = setInterval(async () => {
                             try {
                                 const result = await Editor.Message.request(EXTENSION_NAME, 'get-server-status');
-                                if (result) {
-                                    serverRunning.value = result.running;
-                                    connectedClients.value = result.clients || 0;
-                                    httpUrl.value = result.running ? `http://127.0.0.1:${result.port}/mcp` : '';
-                                }
+                                applyServerStatus(result);
                             } catch (error) {
                                 // Silent retry
                             }
                         }, 2000);
+                    });
+
+                    onUnmounted(() => {
+                        if (statusPollTimer) {
+                            clearInterval(statusPollTimer);
+                            statusPollTimer = null;
+                        }
                     });
                     
                     // ==================== Test Modal State ====================
@@ -560,7 +629,11 @@ module.exports = Editor.Panel.define({
 
                     const executeViaStreamableHttp = async (tool: ToolConfig, cleanArgs: any): Promise<any> => {
                         const port = settings.value.port || 3121;
-                        const endpoint = `http://127.0.0.1:${port}/mcp`;
+                        const endpoint = scopedUrl.value || (
+                            assignedProjectId.value
+                                ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(assignedProjectId.value)}`
+                                : `http://127.0.0.1:${port}/mcp`
+                        );
 
                         const rpcBody = {
                             jsonrpc: '2.0',
@@ -682,10 +755,19 @@ module.exports = Editor.Panel.define({
                         // Data
                         activeTab,
                         serverRunning,
+                        serverConnecting,
                         connectedClients,
                         httpUrl,
+                        scopedUrl,
+                        assignedProjectId,
+                        currentProjectPath,
+                        hubPid,
+                        connectedEditors,
+                        lastHubError,
                         isProcessing,
+                        isRestartingHub,
                         copySuccess,
+                        copyScopedSuccess,
                         pingStatus,
                         searchQuery,
                         settings,
@@ -704,9 +786,11 @@ module.exports = Editor.Panel.define({
                         // Methods
                         switchTab,
                         toggleServer,
+                        restartHub,
                         testHealth,
                         saveSettings,
                         copyUrl,
+                        copyScopedUrl,
                         loadToolManagerState,
                         updateToolStatus,
                         selectAllTools,

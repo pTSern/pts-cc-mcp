@@ -74,6 +74,16 @@
                     "stopServer"
                 ]
             },
+            "restart-hub": {
+                "methods": [
+                    "restartHub"
+                ]
+            },
+            "get-hub-roster": {
+                "methods": [
+                    "getHubRoster"
+                ]
+            },
             "get-server-status": {
                 "methods": [
                     "getServerStatus"

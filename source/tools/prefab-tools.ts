@@ -1443,29 +1443,15 @@ export class PrefabTools implements ToolExecutor {
         }
 
         try {
-            // Use MCP interface to get node component info
-            const port = readSettings().port;
-            const response = await fetch(`http://localhost:${port}/mcp`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    "jsonrpc": "2.0",
-                    "method": "tools/call",
-                    "params": {
-                        "name": "component_get_components",
-                        "arguments": {
-                            "nodeUuid": node.uuid
-                        }
-                    },
-                    "id": Date.now()
-                })
-            });
-
-            const mcpResult = await response.json();
-            if (mcpResult.result?.content?.[0]?.text) {
-                const componentData = JSON.parse(mcpResult.result.content[0].text);
-                if (componentData.success && componentData.data.components) {
-                    // Update node component info with correct data returned by MCP
+            // Query component info directly in-process via MCPServer runtime facade
+            // (faster & immune to multi-project Hub routing ambiguity)
+            const { MCPServer } = require('../mcp-server');
+            const mcp = MCPServer.getInstance ? MCPServer.getInstance() : null;
+            if (mcp) {
+                const componentData = await mcp.executeToolCall('component_get_components', {
+                    nodeUuid: node.uuid
+                });
+                if (componentData?.success && componentData.data?.components) {
                     node.components = componentData.data.components;
                     console.log(`Node ${node.uuid} obtained ${componentData.data.components.length} components with correct types for script components`);
                 }

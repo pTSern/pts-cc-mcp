@@ -1,5 +1,6 @@
 export interface MCPServerSettings {
     port: number;
+    projectId?: string;
     autoStart: boolean;
     enableDebugLog: boolean;
     allowedOrigins: string[];
@@ -7,9 +8,38 @@ export interface MCPServerSettings {
     transport?: 'streamable_http' | 'sse' | 'stdio';
 }
 
+export interface ConnectedEditorInfo {
+    projectId: string;
+    requestedProjectId: string;
+    projectPath: string;
+    projectUuid: string;
+    engineFamily: '3x' | '2x';
+    engineVersion: string;
+    extensionVersion: string;
+    pid: number;
+    activeScene?: string;
+    toolCount: number;
+    capabilities: string[];
+    connectedAt: number;
+}
+
 export interface ServerStatus {
     running: boolean;
     port: number;
+    mode?: 'hub' | 'standalone';
+    connected?: boolean;
+    connecting?: boolean;
+    hubRunning?: boolean;
+    hubPid?: number;
+    hubVersion?: string;
+    projectId?: string;
+    requestedProjectId?: string;
+    projectPath?: string;
+    baseUrl?: string;
+    scopedUrl?: string;
+    clients?: number;
+    connectedEditors?: ConnectedEditorInfo[];
+    lastError?: string | null;
 }
 
 export interface ToolDefinition {

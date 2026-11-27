@@ -880,8 +880,12 @@ export class ValidationTools implements ToolExecutor {
 
     private generateCurlCommand(jsonStr: string): string {
         const escapedJson = jsonStr.replace(/'/g, "'\"'\"'");
-        const port = readSettings().port;
-        return `curl -X POST http://127.0.0.1:${port}/mcp \\
+        const settings = readSettings();
+        const port = settings.port || 3121;
+        const { MCPServer } = require('../mcp-server');
+        const mcp = MCPServer.getInstance ? MCPServer.getInstance() : null;
+        const scopedUrl = mcp?.getStatus?.()?.scopedUrl || `http://127.0.0.1:${port}/mcp`;
+        return `curl -X POST ${scopedUrl} \\
   -H "Content-Type: application/json" \\
   -d '${escapedJson}'`;
     }

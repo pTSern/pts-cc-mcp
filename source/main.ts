@@ -40,7 +40,7 @@ export const methods: { [key: string]: (...any: any) => any } = {
     },
 
     /**
-     * @en Stop the MCP server
+     * @en Stop the MCP server (disconnects this editor from the shared Hub without killing other editors)
      */
     async stopServer() {
         if (mcpServer) {
@@ -48,6 +48,24 @@ export const methods: { [key: string]: (...any: any) => any } = {
         } else {
             console.warn(t('mcp_server_not_init'));
         }
+    },
+
+    /**
+     * @en Restart the shared detached Hub daemon (all open editors auto-reconnect)
+     */
+    async restartHub() {
+        if (mcpServer) {
+            await mcpServer.restartHub();
+            return { success: true, status: mcpServer.getStatus() };
+        }
+        return { success: false, error: t('mcp_server_not_init') };
+    },
+
+    /**
+     * @en Return live connected editor roster from Hub
+     */
+    getHubRoster() {
+        return mcpServer ? mcpServer.getRoster() : [];
     },
 
     /**
@@ -66,15 +84,18 @@ export const methods: { [key: string]: (...any: any) => any } = {
      * @en Update server settings
      */
     updateSettings(settings: MCPServerSettings) {
-        saveSettings(settings);
+        const merged: MCPServerSettings = {
+            ...readSettings(),
+            ...settings,
+            enableDebugLog: (settings as any).enableDebugLog ?? (settings as any).debugLog ?? false
+        };
+        saveSettings(merged);
         if (mcpServer) {
-            mcpServer.stop();
-            mcpServer = new MCPServer(settings);
-            mcpServer.start();
+            mcpServer.updateSettings(merged);
         } else {
-            mcpServer = new MCPServer(settings);
-            mcpServer.start();
+            mcpServer = new MCPServer(merged);
         }
+        return { success: true, settings: merged };
     },
 
     /**

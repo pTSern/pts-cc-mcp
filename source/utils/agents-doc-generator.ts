@@ -1,6 +1,19 @@
 /**
  * Utility to generate standard AGENTS.md and MCP tool documentation snippets for Cocos Creator AI agents
  */
+import { readSettings } from '../settings';
+import { formatDisplayPath, sanitizeProjectId } from '../hub/protocol';
+
+declare const Editor: any;
+
+function getCurrentProjectDocMeta(): { port: number; projectId: string; projectPath: string } {
+    const settings = readSettings();
+    const port = settings.port || 3121;
+    const rawPath = (typeof Editor !== 'undefined' && Editor?.Project?.path) ? String(Editor.Project.path) : '';
+    const projectPath = rawPath ? formatDisplayPath(rawPath) : '<project-root>';
+    const projectId = sanitizeProjectId(settings.projectId, rawPath || undefined);
+    return { port, projectId, projectPath };
+}
 
 export const MCP_DOC_NOTICE = `> [!IMPORTANT]
 > **AI Agent Self-Check Instruction (Mandatory)**:
@@ -9,6 +22,7 @@ export const MCP_DOC_NOTICE = `> [!IMPORTANT]
 > - **If NO (Missing or Incomplete)**: Call the MCP tool \`knowledge_query(action="get_mcp_guide")\` to fetch the complete MCP tools explanation, and write/append it to this \`AGENTS.md\` file immediately before proceeding!`;
 
 export function generateMcpToolExplanationSnippet(): string {
+    const meta = getCurrentProjectDocMeta();
     return `## 🛠️ Cocos Creator MCP Integration (pts-cc-mcp)
 
 ### 1. Mandatory Rule: Prefer MCP for Cocos Creator Editor Interactions
@@ -30,6 +44,7 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 
 | Intent Tool | Key Arguments | Purpose & Best Practice |
 | :--- | :--- | :--- |
+| **\`editor_list\`** | \`action: "list" \\| "ping" \\| "reload"\`, \`projectId\` | Multi-project Hub router discovery: lists all connected Cocos 3.x editors, active scenes, paths, and scoped URLs. |
 | **\`scene_manage\`** | \`action: "get_current" \\| "hierarchy" \\| "inspect" \\| "open" \\| "save" \\| "create" \\| "inspect_headless" \\| "edit_headless"\`, \`scenePath\`, \`targetFile\`, \`chain\` | Scene lifecycle, full tree inspection, scene scripts, and direct fs headless scene inspection/editing. |
 | **\`node_manage\`** | \`action: "query" \\| "create" \\| "delete" \\| "duplicate" \\| "transform" \\| "reparent" \\| "find_nodes" \\| "find_nodes_headless" \\| "create_headless" \\| "delete_headless" \\| "transform_headless" \\| "reparent_headless" \\| "edit_headless"\`, \`targetFile\`, \`nodeUuid\`, \`nodePath\`, \`position\`, \`size\` | Universal node search, creation, transform, hierarchy manipulation, and direct fs headless editing. |
 | **\`component_manage\`** | \`action: "add" \\| "remove" \\| "get" \\| "update" \\| "bind_event" \\| "query_class_info" \\| "add_headless" \\| "remove_headless" \\| "update_headless" \\| "edit_headless"\`, \`targetFile\`, \`nodeUuid\`, \`nodePath\`, \`componentType\`, \`properties\` | Add/remove components, deep property updates with auto-save, click binding, @ccclass reflection, and direct fs headless component authoring. |
@@ -53,11 +68,15 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 
 ---
 
-### 3. Server Endpoints & Transports
+### 3. Multi-Project Hub Endpoints & Identity Routing
 
-- **Streamable HTTP Endpoint**: \`http://127.0.0.1:3121/mcp\` (Preferred JSON-RPC 2.0 transport)
-- **SSE Endpoint**: \`http://127.0.0.1:3121/sse\`
-- **Health Telemetry**: \`http://127.0.0.1:3121/health\`
+- **Shared 3x Hub Endpoint (Streamable HTTP)**: \`http://127.0.0.1:${meta.port}/mcp\`
+- **Scoped Project Endpoint (Pinned to this Editor)**: \`http://127.0.0.1:${meta.port}/mcp/${encodeURIComponent(meta.projectId)}\`
+- **SSE Endpoint**: \`http://127.0.0.1:${meta.port}/sse\` (or scoped \`/sse/${encodeURIComponent(meta.projectId)}\`)
+- **Health & Connected Roster**: \`http://127.0.0.1:${meta.port}/health\`
+- **This Project Identity**: \`projectId: "${meta.projectId}"\` | \`projectPath: "${meta.projectPath}"\`
+
+> **Multi-Project Safety Rule:** When 2+ Cocos Creator 3.x editors are open simultaneously, the Hub operates **fail-closed** on the shared \`/mcp\` URL. Always pass \`projectId: "${meta.projectId}"\` (or \`projectId: "${meta.projectPath}"\`) on tool calls, or connect directly to the Scoped Project Endpoint above. Call \`editor_list\` anytime to inspect connected editors.
 
 ---
 

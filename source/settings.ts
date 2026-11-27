@@ -4,6 +4,7 @@ import { MCPServerSettings } from './types';
 
 const DEFAULT_SETTINGS: MCPServerSettings = {
     port: 3121,
+    projectId: '',
     autoStart: false,
     enableDebugLog: false,
     allowedOrigins: ['*'],

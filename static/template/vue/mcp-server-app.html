@@ -13,7 +13,7 @@
             <!-- Live Status Pill in Header -->
             <div class="status-pill" :class="{ 'is-running': serverRunning, 'is-stopped': !serverRunning }">
                 <span class="status-dot"></span>
-                <span class="status-text">{{ serverRunning ? (t('running') + ' :' + settings.port) : t('stopped') }}</span>
+                <span class="status-text">{{ serverRunning ? (assignedProjectId + ' @ :' + settings.port) : t('stopped') }}</span>
             </div>
         </div>
 
@@ -65,22 +65,33 @@
                 </div>
                 <div class="hero-status-meta">
                     <div class="hero-state-title">
-                        {{ serverRunning ? t('running') : t('stopped') }}
+                        {{ serverRunning ? t('hub_connected') : t('hub_disconnected') }}
                     </div>
                     <div class="hero-state-desc">
-                        <span v-if="serverRunning">Listening on port <strong>{{ settings.port }}</strong> &bull; Ready for MCP client requests</span>
-                        <span v-else>Engine is offline. Start the server to enable AI agent tool calls.</span>
+                        <span v-if="serverRunning">
+                            3x Hub <strong>:{{ settings.port }}</strong> (PID {{ hubPid }}) &bull; ID: <strong class="font-mono">{{ assignedProjectId }}</strong>
+                        </span>
+                        <span v-else>{{ lastHubError || 'Disconnected from shared 3x MCP Hub. Connect to expose this editor to AI agents.' }}</span>
                     </div>
                 </div>
-                <div class="hero-status-toggle">
+                <div class="hero-status-toggle hero-actions-group">
                     <button
                         class="pts-btn toggle-server-btn"
-                        :class="serverRunning ? 'btn-danger' : 'btn-primary'"
+                        :class="(serverRunning || serverConnecting) ? 'btn-danger' : 'btn-primary'"
                         :disabled="isProcessing"
                         @click="toggleServer"
                     >
-                        <span class="btn-icon">{{ serverRunning ? '⏹' : '▶' }}</span>
-                        <span>{{ serverRunning ? t('stop_server') : t('start_server') }}</span>
+                        <span class="btn-icon">{{ (serverRunning || serverConnecting) ? '⏹' : '▶' }}</span>
+                        <span>{{ serverRunning ? t('disconnect_hub') : (serverConnecting ? t('cancel') : t('connect_hub')) }}</span>
+                    </button>
+                    <button
+                        v-if="serverRunning"
+                        class="pts-btn btn-secondary restart-hub-btn"
+                        :disabled="isRestartingHub"
+                        @click="restartHub"
+                        :title="t('restart_hub')"
+                    >
+                        <span>↻ {{ t('restart_hub') }}</span>
                     </button>
                 </div>
             </div>
@@ -92,7 +103,7 @@
                     <div class="stat-value font-mono">{{ settings.port }}</div>
                 </div>
                 <div class="stat-cell">
-                    <div class="stat-label">{{ t('connections') }}</div>
+                    <div class="stat-label">{{ t('connected_editors') }}</div>
                     <div class="stat-value font-mono">{{ connectedClients }}</div>
                 </div>
                 <div class="stat-cell">
@@ -100,8 +111,8 @@
                     <div class="stat-value font-mono">{{ enabledTools }} <span class="stat-sub">/ {{ totalTools }}</span></div>
                 </div>
                 <div class="stat-cell">
-                    <div class="stat-label">Transport</div>
-                    <div class="stat-value font-mono">Streamable HTTP</div>
+                    <div class="stat-label">{{ t('project_id') }}</div>
+                    <div class="stat-value font-mono">{{ assignedProjectId || '-' }}</div>
                 </div>
             </div>
         </section>
@@ -110,10 +121,19 @@
         <section class="pts-card" v-if="serverRunning">
             <div class="card-header">
                 <h3>{{ t('connection_info') }}</h3>
-                <span class="endpoint-badge">JSON-RPC 2.0</span>
+                <span class="endpoint-badge">MULTI-PROJECT HUB</span>
             </div>
             <div class="endpoint-group">
                 <div class="endpoint-field">
+                    <label class="endpoint-label">{{ t('scoped_url') }} <span class="scoped-badge">PINNED</span></label>
+                    <div class="endpoint-input-box">
+                        <input type="text" class="endpoint-input font-mono" :value="scopedUrl" readonly />
+                        <button class="pts-btn btn-secondary copy-btn" :class="{ 'copied': copyScopedSuccess }" @click="copyScopedUrl">
+                            {{ copyScopedSuccess ? t('copied') : t('copy') }}
+                        </button>
+                    </div>
+                </div>
+                <div class="endpoint-field" style="margin-top: 8px;">
                     <label class="endpoint-label">{{ t('http_url') }}</label>
                     <div class="endpoint-input-box">
                         <input type="text" class="endpoint-input font-mono" :value="httpUrl" readonly />
@@ -123,7 +143,31 @@
                     </div>
                 </div>
                 <div class="endpoint-hint">
-                    Use this URL in your MCP client (Antigravity, Cursor, Claude Desktop, Windsurf, or custom script).
+                    Use the <strong>Scoped URL</strong> for per-project MCP configs (hard-pinned to this editor), or the shared Hub URL with <code>projectId: "{{ assignedProjectId }}"</code>.
+                </div>
+            </div>
+        </section>
+
+        <!-- Live Connected Editors Roster -->
+        <section class="pts-card" v-if="serverRunning && connectedEditors.length > 0">
+            <div class="card-header">
+                <h3>{{ t('connected_editors') }} ({{ connectedEditors.length }})</h3>
+                <span class="endpoint-badge">3x HUB ROSTER</span>
+            </div>
+            <div class="roster-list">
+                <div
+                    v-for="ed in connectedEditors"
+                    :key="ed.projectId"
+                    class="roster-item"
+                    :class="{ 'is-current': ed.projectId === assignedProjectId }"
+                >
+                    <div class="roster-item-top">
+                        <span class="roster-id font-mono">{{ ed.projectId }}</span>
+                        <span v-if="ed.projectId === assignedProjectId" class="roster-this-badge">THIS EDITOR</span>
+                        <span class="roster-ver font-mono">v{{ ed.engineVersion }}</span>
+                        <span class="roster-tools font-mono">{{ ed.toolCount }} tools</span>
+                    </div>
+                    <div class="roster-path font-mono">{{ ed.projectPath }}</div>
                 </div>
             </div>
         </section>
@@ -136,8 +180,23 @@
             <div class="settings-form">
                 <div class="setting-row">
                     <div class="setting-desc">
+                        <div class="setting-title">{{ t('project_id') }}</div>
+                        <div class="setting-subtitle">{{ t('project_id_desc') }}</div>
+                    </div>
+                    <div class="setting-control">
+                        <input
+                            type="text"
+                            class="project-id-input font-mono"
+                            v-model="settings.projectId"
+                            :placeholder="assignedProjectId || 'auto (folder name)'"
+                        />
+                    </div>
+                </div>
+
+                <div class="setting-row">
+                    <div class="setting-desc">
                         <div class="setting-title">{{ t('port') }}</div>
-                        <div class="setting-subtitle">Default MCP listening port (1024 - 65535)</div>
+                        <div class="setting-subtitle">Shared 3x Hub MCP port (default 3121)</div>
                     </div>
                     <div class="setting-control">
                         <ui-num-input v-model="settings.port" :min="1024" :max="65535" :step="1" :disabled="serverRunning">

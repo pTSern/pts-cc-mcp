@@ -1444,6 +1444,106 @@
     color: #fb7185;
 }
 
+/* ==================== Multi-Project Hub & Roster Styles ==================== */
+.hero-actions-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.restart-hub-btn {
+    padding: 6px 10px;
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.scoped-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #10b981;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    vertical-align: middle;
+}
+
+.project-id-input {
+    width: 180px;
+    padding: 5px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: #0d111a;
+    color: var(--pts-text-main);
+    font-size: 12px;
+    outline: none;
+}
+
+.project-id-input:focus {
+    border-color: var(--pts-primary);
+    box-shadow: 0 0 0 2px var(--pts-primary-glow);
+}
+
+.roster-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.roster-item {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(15, 20, 30, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.roster-item.is-current {
+    border-color: rgba(14, 165, 233, 0.45);
+    background: rgba(14, 165, 233, 0.08);
+}
+
+.roster-item-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.roster-id {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--pts-text-main);
+}
+
+.roster-this-badge {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #38bdf8;
+    background: rgba(14, 165, 233, 0.18);
+    border: 1px solid rgba(14, 165, 233, 0.4);
+}
+
+.roster-ver,
+.roster-tools {
+    font-size: 11px;
+    color: var(--pts-text-muted);
+}
+
+.roster-tools {
+    margin-left: auto;
+}
+
+.roster-path {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--pts-text-sub);
+    word-break: break-all;
+}
+
 /* ==================== Responsive Queries for Narrow / Shrunk Panels ==================== */
 @media (max-width: 520px) {
     .brand-header {
