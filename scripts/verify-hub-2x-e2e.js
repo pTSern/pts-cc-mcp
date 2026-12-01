@@ -278,7 +278,7 @@ async function run() {
         assert.ok(ambig.error.includes('Ambiguous target'));
         passed.push('4. Fail-closed rejected ambiguous unscoped call with 4 editors');
 
-        // 5. Explicit routing by slug, canonical Windows path, UUID + stripped projectId
+        // 5. Explicit routing by slug, canonical Windows path, UUID + stripped projectId + live updateConfig reconnect
         const bySlug = parseMcpToolJson((await httpRequest('POST', '/mcp', {
             jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'scene_manage', arguments: { action: 'get_current', projectId: 'projA' } }
         })).json);
@@ -294,7 +294,13 @@ async function run() {
             jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'scene_manage', arguments: { action: 'get_current', projectId: 'uuid-2x-g2' } }
         })).json);
         assert.strictEqual(byUuid.handledBy, 'game-2');
-        passed.push('5. Explicit routing by slug, Windows path, UUID + stripped projectId');
+
+        await edA.client.updateConfig({ requestedProjectId: 'projA-renamed' });
+        assert.strictEqual(edA.client.getState().assignedProjectId, 'projA-renamed');
+        assert.ok(edA.client.getState().scopedUrl.endsWith('/mcp/projA-renamed'));
+        await edA.client.updateConfig({ requestedProjectId: 'projA' });
+        assert.strictEqual(edA.client.getState().assignedProjectId, 'projA');
+        passed.push('5. Explicit routing by slug, Windows path, UUID, stripped projectId & awaited updateConfig reconnect');
 
         // 6. URL-scoped /mcp/:projectId pinning + escape refusal
         const scopedTools = (await httpRequest('POST', '/mcp/projA', { jsonrpc: '2.0', id: 6, method: 'tools/list' })).json.result.tools;

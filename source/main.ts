@@ -93,19 +93,53 @@ const messages: Record<string, (event: any, ...args: any[]) => void> = {
     },
 
     'update-settings'(event: any, rawSettings: Partial<MCPServerSettings>) {
-        try {
+        Promise.resolve().then(async () => {
+            const prev = readSettings();
+            const rawPort = Number(rawSettings?.port);
+            const port = Number.isFinite(rawPort) && rawPort >= 1024 && rawPort <= 65535
+                ? Math.floor(rawPort)
+                : (prev.port || 3122);
+            const rawMaxConn = Number(rawSettings?.maxConnections);
+            const maxConnections = Number.isFinite(rawMaxConn) && rawMaxConn >= 1 && rawMaxConn <= 100
+                ? Math.floor(rawMaxConn)
+                : (prev.maxConnections || 10);
+            const projectId = typeof rawSettings?.projectId === 'string'
+                ? rawSettings.projectId.trim()
+                : (prev.projectId || '');
+
             const merged: MCPServerSettings = {
-                ...readSettings(),
+                ...prev,
                 ...(rawSettings || {}),
-                enableDebugLog: (rawSettings as any)?.enableDebugLog ?? (rawSettings as any)?.debugLog ?? readSettings().enableDebugLog
+                port,
+                maxConnections,
+                projectId,
+                autoStart: rawSettings?.autoStart !== undefined ? Boolean(rawSettings.autoStart) : Boolean(prev.autoStart),
+                enableDebugLog: Boolean(
+                    (rawSettings as any)?.enableDebugLog ?? (rawSettings as any)?.debugLog ?? prev.enableDebugLog
+                )
             };
+
             saveSettings(merged);
-            if (mcpServer) mcpServer.updateSettings(merged);
-            else mcpServer = new MCPServer(merged);
-            replyOk(event, { success: true, settings: merged });
-        } catch (err) {
+            let warning: string | undefined;
+            if (mcpServer) {
+                try {
+                    await mcpServer.updateSettings(merged);
+                } catch (e: any) {
+                    warning = e?.message || String(e);
+                }
+            } else {
+                mcpServer = new MCPServer(merged);
+            }
+            console.log('[pts-cc-mcp:2x] Settings saved:', merged);
+            replyOk(event, {
+                success: true,
+                settings: merged,
+                status: mcpServer.getStatus(),
+                warning
+            });
+        }).catch((err) => {
             replyErr(event, err);
-        }
+        });
     },
 
     'getToolsList'(event: any) {

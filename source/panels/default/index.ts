@@ -32,6 +32,9 @@ interface PanelState {
     copyBaseOk: boolean;
     copyScopedOk: boolean;
     settingsChanged: boolean;
+    savingSettings: boolean;
+    saveJustSucceeded: boolean;
+    saveStatus: { ok: boolean; text: string } | null;
     searchQuery: string;
     tools: PanelToolItem[];
     testModal: {
@@ -135,6 +138,9 @@ export = Editor.Panel.extend({
             copyBaseOk: false,
             copyScopedOk: false,
             settingsChanged: false,
+            savingSettings: false,
+            saveJustSucceeded: false,
+            saveStatus: null,
             searchQuery: '',
             tools: [],
             testModal: {
@@ -154,9 +160,17 @@ export = Editor.Panel.extend({
         };
 
         let pollTimer: any = null;
+        let saveFeedbackTimer: any = null;
         let destroyed = false;
         let lastStatusDigest = '';
         let pendingRender = false;
+
+        const clearSaveFeedbackTimer = () => {
+            if (saveFeedbackTimer) {
+                clearTimeout(saveFeedbackTimer);
+                saveFeedbackTimer = null;
+            }
+        };
 
         const applyStatus = (st: any, syncSettings: boolean = false) => {
             if (!st) return;
@@ -229,7 +243,7 @@ export = Editor.Panel.extend({
 
         const render = (fromPoll: boolean = false) => {
             if (destroyed) return;
-            if (fromPoll && (state.testModal.visible || isEditingInput())) {
+            if (fromPoll && (state.savingSettings || state.testModal.visible || isEditingInput())) {
                 pendingRender = true;
                 return;
             }
@@ -409,9 +423,14 @@ export = Editor.Panel.extend({
                                     <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('debug_log'))}</div></div>
                                     <div class="setting-control"><input type="checkbox" id="inputDebugLog" ${state.debugLog ? 'checked' : ''} /></div>
                                 </div>
+                                <div class="setting-row">
+                                    <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('max_connections'))}</div></div>
+                                    <div class="setting-control"><input type="number" id="inputMaxConnections" class="project-id-input font-mono" min="1" max="100" value="${state.maxConnections}" /></div>
+                                </div>
                             </div>
                             <div class="card-footer">
-                                <button class="pts-btn btn-primary" id="btnSaveSettings" ${state.settingsChanged ? '' : 'disabled'}>${escapeHtml(tr('save_settings'))}</button>
+                                <span class="save-feedback ${state.saveStatus ? (state.saveStatus.ok ? 'is-ok' : 'is-err') : ''}">${state.saveStatus ? escapeHtml(state.saveStatus.text) : ''}</span>
+                                <button type="button" class="pts-btn btn-primary" id="btnSaveSettings" ${(state.savingSettings || !state.settingsChanged) ? 'disabled' : ''}>${escapeHtml(state.savingSettings ? tr('loading') : (state.saveJustSucceeded ? `✓ ${tr('saved')}` : tr('save_settings')))}</button>
                             </div>
                         </section>
                     </div>
@@ -516,24 +535,103 @@ export = Editor.Panel.extend({
                 }, 150);
             };
 
-            const markDirty = () => { state.settingsChanged = true; const btn = byId('btnSaveSettings') as HTMLButtonElement | null; if (btn) btn.disabled = false; };
+            const markDirty = () => {
+                state.settingsChanged = true;
+                state.saveJustSucceeded = false;
+                state.saveStatus = null;
+                clearSaveFeedbackTimer();
+                const feedbackEl = rootEl.querySelector('.save-feedback') as HTMLElement | null;
+                if (feedbackEl) {
+                    feedbackEl.textContent = '';
+                    feedbackEl.className = 'save-feedback';
+                }
+                const btn = byId('btnSaveSettings') as HTMLButtonElement | null;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = tr('save_settings');
+                }
+            };
             byId('inputProjectId')?.addEventListener('input', (e: any) => { state.projectIdSetting = e.target.value; markDirty(); });
             byId('inputProjectId')?.addEventListener('blur', schedulePendingFlush);
             byId('inputPort')?.addEventListener('input', (e: any) => { state.port = Number(e.target.value) || 3122; markDirty(); });
             byId('inputPort')?.addEventListener('blur', schedulePendingFlush);
             byId('inputAutoStart')?.addEventListener('change', (e: any) => { state.autoStart = Boolean(e.target.checked); markDirty(); });
             byId('inputDebugLog')?.addEventListener('change', (e: any) => { state.debugLog = Boolean(e.target.checked); markDirty(); });
+            byId('inputMaxConnections')?.addEventListener('input', (e: any) => { state.maxConnections = Number(e.target.value) || 10; markDirty(); });
+            byId('inputMaxConnections')?.addEventListener('blur', schedulePendingFlush);
 
             byId('btnSaveSettings')?.addEventListener('click', async () => {
-                await ipcMain('update-settings', {
-                    port: state.port,
-                    projectId: state.projectIdSetting,
-                    autoStart: state.autoStart,
-                    enableDebugLog: state.debugLog,
-                    maxConnections: state.maxConnections
-                }).catch(() => {});
-                state.settingsChanged = false;
-                await refreshStatus(false);
+                if (state.savingSettings) return;
+                pendingRender = false;
+                clearSaveFeedbackTimer();
+
+                const projInput = byId('inputProjectId') as HTMLInputElement | null;
+                const portInput = byId('inputPort') as HTMLInputElement | null;
+                const autoInput = byId('inputAutoStart') as HTMLInputElement | null;
+                const dbgInput = byId('inputDebugLog') as HTMLInputElement | null;
+                const maxConnInput = byId('inputMaxConnections') as HTMLInputElement | null;
+
+                if (projInput) state.projectIdSetting = projInput.value.trim();
+                if (portInput) {
+                    const p = Number(portInput.value);
+                    if (Number.isFinite(p) && p >= 1024 && p <= 65535) state.port = Math.floor(p);
+                }
+                if (autoInput) state.autoStart = Boolean(autoInput.checked);
+                if (dbgInput) state.debugLog = Boolean(dbgInput.checked);
+                if (maxConnInput) {
+                    const mc = Number(maxConnInput.value);
+                    if (Number.isFinite(mc) && mc >= 1 && mc <= 100) state.maxConnections = Math.floor(mc);
+                }
+
+                state.savingSettings = true;
+                state.saveJustSucceeded = false;
+                state.saveStatus = null;
+                render(false);
+
+                try {
+                    const res = await ipcMain('update-settings', {
+                        port: state.port,
+                        projectId: state.projectIdSetting,
+                        autoStart: state.autoStart,
+                        enableDebugLog: state.debugLog,
+                        maxConnections: state.maxConnections
+                    });
+                    if (!res || res.success === false) {
+                        throw new Error(res?.error || tr('failed_to_save'));
+                    }
+                    if (res.status) {
+                        applyStatus({ ...res.status, settings: res.settings }, true);
+                        lastStatusDigest = computeStatusDigest(res.status);
+                    } else if (res.settings) {
+                        state.port = res.settings.port || state.port;
+                        state.projectIdSetting = res.settings.projectId || '';
+                        state.autoStart = Boolean(res.settings.autoStart);
+                        state.debugLog = Boolean(res.settings.enableDebugLog);
+                        state.maxConnections = res.settings.maxConnections || state.maxConnections;
+                    }
+                    state.settingsChanged = false;
+                    state.saveJustSucceeded = true;
+                    state.saveStatus = {
+                        ok: !res.warning,
+                        text: res.warning ? `${tr('settings_saved')} (${res.warning})` : tr('settings_saved')
+                    };
+                    saveFeedbackTimer = setTimeout(() => {
+                        state.saveJustSucceeded = false;
+                        if (state.saveStatus?.ok) {
+                            state.saveStatus = null;
+                        }
+                        if (!destroyed) render(true);
+                    }, 3000);
+                } catch (err: any) {
+                    console.error('[MCPPanel:2x] Failed to save settings:', err);
+                    state.saveStatus = {
+                        ok: false,
+                        text: `${tr('failed_to_save')}: ${err?.message || String(err)}`
+                    };
+                } finally {
+                    state.savingSettings = false;
+                    if (!destroyed) render(false);
+                }
             });
 
             byId('inputSearch')?.addEventListener('input', (e: any) => {
@@ -640,6 +738,7 @@ export = Editor.Panel.extend({
             destroy: () => {
                 destroyed = true;
                 if (pollTimer) clearInterval(pollTimer);
+                clearSaveFeedbackTimer();
             }
         });
     },
