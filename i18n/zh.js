@@ -3,13 +3,13 @@
 module.exports = {
     // Brand & General
     "extension_name": "pTS MCP Server",
-    "description": "适用于 Cocos Creator 3.8 的 AI MCP 服务器",
+    "description": "适用于 Cocos Creator 2.4.x 的 AI MCP 服务器",
     "panel_title": "pTS MCP",
     "open_panel": "打开面板",
     "brand_name": "pTS MCP",
-    "brand_tag": "STUDIO ENGINE BRIDGE",
-    "brand_slogan": "Cocos Creator 3.8.8 引擎桥接服务",
-    "version_label": "v1.5.4",
+    "brand_tag": "2.4.x HUB BRIDGE",
+    "brand_slogan": "Cocos Creator 2.4.x 多项目 Hub 桥接",
+    "version_label": "v2.0.0",
     "language": "语言",
 
     // Tabs
@@ -24,7 +24,7 @@ module.exports = {
     "connect_hub": "连接到 Hub",
     "disconnect_hub": "断开连接",
     "restart_hub": "重启 Hub",
-    "hub_connected": "已连接到 3x Hub",
+    "hub_connected": "已连接到 2x Hub",
     "hub_disconnected": "未连接",
     "connected_editors": "已连接编辑器",
     "project_id": "项目 ID",

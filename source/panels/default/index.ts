@@ -1,15 +1,9 @@
-/* eslint-disable vue/one-component-per-file */
-
-import { readFileSync } from 'fs-extra';
-import { join } from 'path';
-import { createApp, App, defineComponent, ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import * as fs from 'fs';
+import * as path from 'path';
 import { EXTENSION_NAME } from '../../constants';
 import { enDict, zhDict, viDict } from '../../utils/i18n';
 
-const panelDataMap = new WeakMap<any, App>();
-
-// Tool configuration interface
-interface ToolConfig {
+interface PanelToolItem {
     category: string;
     name: string;
     enabled: boolean;
@@ -17,815 +11,641 @@ interface ToolConfig {
     inputSchema?: any;
 }
 
-export interface ToolPropertyDef {
-    name: string;
-    type: string;
-    description: string;
-    required: boolean;
-    enum?: string[];
-    default?: any;
-    placeholder?: string;
-}
-
-export interface TestModalState {
-    visible: boolean;
-    mode: 'default' | 'manual';
-    tool: ToolConfig | null;
-    properties: ToolPropertyDef[];
-    params: Record<string, any>;
-    isRunning: boolean;
-    result: any | null;
-    error: string | null;
-    execTime: number | null;
-}
-
-// Server settings interface
-interface ServerSettings {
+interface PanelState {
+    lang: string;
+    activeTab: 'server' | 'tools';
+    running: boolean;
+    connecting: boolean;
+    hubPid: number;
+    clients: number;
     port: number;
-    projectId: string;
+    projectIdSetting: string;
+    assignedProjectId: string;
     autoStart: boolean;
     debugLog: boolean;
     maxConnections: number;
+    httpUrl: string;
+    scopedUrl: string;
+    connectedEditors: any[];
+    lastError: string | null;
+    pingStatus: string | null;
+    copyBaseOk: boolean;
+    copyScopedOk: boolean;
+    settingsChanged: boolean;
+    searchQuery: string;
+    tools: PanelToolItem[];
+    testModal: {
+        visible: boolean;
+        tool: PanelToolItem | null;
+        paramsJson: string;
+        running: boolean;
+        result: string;
+        error: string;
+        execMs: number | null;
+    };
 }
 
-interface RosterEditorItem {
-    projectId: string;
-    projectPath: string;
-    engineVersion: string;
-    toolCount: number;
-    pid: number;
-    activeScene?: string;
-}
+const translations: Record<string, Record<string, string>> = {
+    en: enDict,
+    zh: zhDict,
+    vi: viDict
+};
 
-function parseToolProperties(inputSchema: any): ToolPropertyDef[] {
-    if (!inputSchema) return [];
-    let schema = inputSchema;
-    if (typeof schema === 'string') {
-        try {
-            schema = JSON.parse(schema);
-        } catch {
-            return [];
-        }
-    }
-    const propertiesObj = schema.properties || {};
-    const requiredList = Array.isArray(schema.required) ? schema.required : [];
-    const result: ToolPropertyDef[] = [];
-
-    for (const [key, prop] of Object.entries<any>(propertiesObj)) {
-        if (!prop) continue;
-        const type = prop.type || (Array.isArray(prop.enum) ? 'string' : 'string');
-        const enumValues = Array.isArray(prop.enum) ? prop.enum : undefined;
-        let placeholder = '';
-        if (type === 'string') {
-            if (key.toLowerCase().includes('path')) placeholder = 'e.g. db://assets/Scene/main.scene';
-            else if (key.toLowerCase().includes('uuid')) placeholder = 'e.g. root or node-uuid';
-            else placeholder = prop.description ? prop.description.slice(0, 40) : '';
-        } else if (type === 'number') {
-            placeholder = '0';
-        } else if (type === 'object') {
-            placeholder = '{}';
-        } else if (type === 'array') {
-            placeholder = '[]';
-        }
-
-        result.push({
-            name: key,
-            type: type,
-            description: prop.description || key,
-            required: requiredList.includes(key),
-            enum: enumValues,
-            default: prop.default,
-            placeholder: placeholder
+function ipcMain(msg: string, ...args: any[]): Promise<any> {
+    return new Promise((resolve, reject) => {
+        Editor.Ipc.sendToMain(`${EXTENSION_NAME}:${msg}`, ...args, (err: any, res: any) => {
+            if (err) reject(err);
+            else resolve(res);
         });
-    }
-
-    result.sort((a, b) => {
-        if (a.name === 'action') return -1;
-        if (b.name === 'action') return 1;
-        if (a.required && !b.required) return -1;
-        if (!a.required && b.required) return 1;
-        return a.name.localeCompare(b.name);
     });
-
-    return result;
 }
 
-function createDefaultParams(properties: ToolPropertyDef[]): Record<string, any> {
-    const params: Record<string, any> = {};
-    const safeActions = [
-        'query', 'get_current', 'get_list', 'get_info', 'info', 'inspect', 'list', 'status',
-        'check_ready', 'check_scene', 'history', 'get_stats', 'get', 'resolve', 'manifest',
-        'generate_url', 'check_assets', 'check_viewport', 'list_snapshots', 'compile_watch',
-        'query_tool', 'query_pivot', 'query_coordinate', 'query_view_mode', 'query_2d_3d',
-        'query_grid', 'query_3d_mode', 'query_size', 'get_status', 'get_tree_graph', 'list_scenes', 'list_workflows'
-    ];
+function escapeHtml(raw: any): string {
+    return String(raw ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
 
-    for (const prop of properties) {
-        if (prop.default !== undefined) {
-            params[prop.name] = prop.default;
-        } else if (prop.enum && prop.enum.length > 0) {
-            if (prop.name === 'action') {
-                const foundSafe = prop.enum.find(e =>
-                    safeActions.includes(e) ||
-                    e.startsWith('query') ||
-                    e.startsWith('get') ||
-                    e.startsWith('list') ||
-                    e.startsWith('check') ||
-                    e.includes('status')
-                );
-                params[prop.name] = foundSafe || prop.enum[0];
-            } else {
-                params[prop.name] = prop.enum[0];
-            }
-        } else if (prop.type === 'boolean') {
-            if (prop.name === 'includeUiNodes') params[prop.name] = true;
-            else params[prop.name] = false;
-        } else if (prop.type === 'number') {
-            if (prop.name === 'maxDepth') params[prop.name] = 5;
-            else if (prop.name === 'sample') params[prop.name] = 60;
-            else if (prop.name === 'speed') params[prop.name] = 1;
-            else if (prop.name === 'duration') params[prop.name] = 50;
-            else if (prop.name === 'x' || prop.name === 'startX') params[prop.name] = 100;
-            else if (prop.name === 'y' || prop.name === 'startY') params[prop.name] = 100;
-            else if (prop.name === 'endX' || prop.name === 'endY') params[prop.name] = 200;
-            else if (prop.name === 'size') params[prop.name] = 30;
-            else params[prop.name] = 0;
-        } else if (prop.type === 'object') {
-            if (prop.name === 'tree') {
-                params[prop.name] = '{"name":"NewUI","components":[{"type":"cc.UITransform"}]}';
-            } else {
-                params[prop.name] = '';
-            }
-        } else if (prop.type === 'array') {
-            params[prop.name] = '[]';
-        } else {
-            if (prop.name === 'action') {
-                params[prop.name] = 'get';
-            } else if (prop.name === 'folder') {
-                params[prop.name] = 'db://assets';
-            } else if (prop.name === 'code') {
-                params[prop.name] = 'cc.director.getScene()?.name || "Scene Loaded"';
-            } else if (prop.name === 'target') {
-                params[prop.name] = 'Canvas';
-            } else if (prop.name.toLowerCase().includes('path')) {
-                params[prop.name] = 'db://assets/Scene/main.scene';
-            } else if (prop.name.toLowerCase().includes('uuid')) {
-                params[prop.name] = '';
-            } else {
-                params[prop.name] = '';
-            }
+function copyToClipboard(text: string): Promise<boolean> {
+    if (!text) return Promise.resolve(false);
+    try {
+        const electron = require('electron');
+        if (electron && electron.clipboard && typeof electron.clipboard.writeText === 'function') {
+            electron.clipboard.writeText(text);
+            return Promise.resolve(true);
         }
+    } catch {}
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text).then(() => true).catch(() => fallbackExecCopy(text));
     }
-    return params;
+    return Promise.resolve(fallbackExecCopy(text));
 }
 
-function prepareCallArgs(properties: ToolPropertyDef[], rawParams: Record<string, any>): Record<string, any> {
-    const cleanArgs: Record<string, any> = {};
-    for (const prop of properties) {
-        const val = rawParams[prop.name];
-        if (val === undefined || val === null || val === '') {
-            if (prop.required && prop.type === 'boolean') {
-                cleanArgs[prop.name] = false;
-            }
-            continue;
-        }
-
-        if (prop.type === 'number') {
-            cleanArgs[prop.name] = Number(val);
-        } else if (prop.type === 'boolean') {
-            cleanArgs[prop.name] = Boolean(val);
-        } else if (prop.type === 'object' || prop.type === 'array') {
-            if (typeof val === 'string') {
-                try {
-                    cleanArgs[prop.name] = JSON.parse(val);
-                } catch {
-                    cleanArgs[prop.name] = val;
-                }
-            } else {
-                cleanArgs[prop.name] = val;
-            }
-        } else {
-            cleanArgs[prop.name] = val;
-        }
+function fallbackExecCopy(text: string): boolean {
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return Boolean(ok);
+    } catch {
+        return false;
     }
-    return cleanArgs;
 }
 
-module.exports = Editor.Panel.define({
-    listeners: {
-        show() { 
-            console.log('[pTS MCP Panel] Panel shown'); 
-        },
-        hide() { 
-            console.log('[pTS MCP Panel] Panel hidden'); 
-        },
-    },
-    template: readFileSync(join(__dirname, '../../../static/template/default/index.html'), 'utf-8'),
-    style: readFileSync(join(__dirname, '../../../static/style/default/index.css'), 'utf-8'),
+const panelControllers = new WeakMap<any, { destroy: () => void }>();
+
+export = Editor.Panel.extend({
+    template: fs.readFileSync(path.join(__dirname, '../../../static/template/default/index.html'), 'utf8'),
+    style: fs.readFileSync(path.join(__dirname, '../../../static/style/default/index.css'), 'utf8'),
+
     $: {
-        app: '#app',
-        panelTitle: '#panelTitle',
+        app: '#app'
     },
+
     ready() {
-        if (this.$.app) {
-            const app = createApp({});
-            app.config.compilerOptions.isCustomElement = (tag) => tag.startsWith('ui-');
-            
-            // Main application component
-            app.component('McpServerApp', defineComponent({
-                setup() {
-                    // ==================== i18n System ====================
-                    const translations: Record<string, Record<string, string>> = {
-                        en: enDict,
-                        zh: zhDict,
-                        vi: viDict
+        const rootEl: HTMLElement | null = this.$app || null;
+        if (!rootEl) return;
+
+        const savedLang = (typeof localStorage !== 'undefined' && localStorage.getItem('pts-mcp-2x-lang')) || 'en';
+        const state: PanelState = {
+            lang: savedLang,
+            activeTab: 'server',
+            running: false,
+            connecting: false,
+            hubPid: 0,
+            clients: 0,
+            port: 3122,
+            projectIdSetting: '',
+            assignedProjectId: '',
+            autoStart: false,
+            debugLog: false,
+            maxConnections: 10,
+            httpUrl: '',
+            scopedUrl: '',
+            connectedEditors: [],
+            lastError: null,
+            pingStatus: null,
+            copyBaseOk: false,
+            copyScopedOk: false,
+            settingsChanged: false,
+            searchQuery: '',
+            tools: [],
+            testModal: {
+                visible: false,
+                tool: null,
+                paramsJson: '{}',
+                running: false,
+                result: '',
+                error: '',
+                execMs: null
+            }
+        };
+
+        const tr = (key: string): string => {
+            const dict = translations[state.lang] || translations.en || {};
+            return dict[key] || key;
+        };
+
+        let pollTimer: any = null;
+        let destroyed = false;
+        let lastStatusDigest = '';
+        let pendingRender = false;
+
+        const applyStatus = (st: any, syncSettings: boolean = false) => {
+            if (!st) return;
+            state.running = Boolean(st.running);
+            state.connecting = Boolean(st.connecting);
+            state.hubPid = st.hubPid || 0;
+            state.clients = st.clients || (Array.isArray(st.connectedEditors) ? st.connectedEditors.length : 0);
+            state.assignedProjectId = st.projectId || '';
+            state.httpUrl = st.running ? (st.baseUrl || `http://127.0.0.1:${st.port}/mcp`) : '';
+            state.scopedUrl = st.running ? (st.scopedUrl || state.httpUrl) : '';
+            state.connectedEditors = Array.isArray(st.connectedEditors) ? st.connectedEditors : [];
+            state.lastError = st.lastError || null;
+            if (syncSettings && st.settings) {
+                state.port = st.settings.port || 3122;
+                state.projectIdSetting = st.settings.projectId || '';
+                state.autoStart = Boolean(st.settings.autoStart);
+                state.debugLog = Boolean(st.settings.enableDebugLog);
+                state.maxConnections = st.settings.maxConnections || 10;
+                state.settingsChanged = false;
+            }
+        };
+
+        const computeStatusDigest = (st: any): string => {
+            const editors = Array.isArray(st?.connectedEditors)
+                ? st.connectedEditors.map((e: any) => `${e.projectId}:${e.toolCount}:${e.engineVersion}`).join('|')
+                : '';
+            return JSON.stringify([
+                Boolean(st?.running),
+                Boolean(st?.connecting),
+                st?.hubPid || 0,
+                st?.port || 3122,
+                st?.projectId || '',
+                st?.baseUrl || '',
+                st?.scopedUrl || '',
+                st?.lastError || '',
+                editors
+            ]);
+        };
+
+        const refreshStatus = async (syncSettings: boolean = false) => {
+            try {
+                const st = await ipcMain('get-server-status');
+                const digest = computeStatusDigest(st);
+                if (!syncSettings && digest === lastStatusDigest) {
+                    return;
+                }
+                lastStatusDigest = digest;
+                applyStatus(st, syncSettings);
+                if (!destroyed) render(!syncSettings);
+            } catch {}
+        };
+
+        const loadTools = async () => {
+            try {
+                const tm = await ipcMain('getToolManagerState');
+                if (tm && tm.success) {
+                    state.tools = tm.availableTools || [];
+                    if (!destroyed) render();
+                }
+            } catch {}
+        };
+
+        const isEditingInput = (): boolean => {
+            const rootNode = rootEl.getRootNode() as any;
+            const active = rootNode?.activeElement || document.activeElement;
+            if (!active || !rootEl.contains(active)) return false;
+            const tag = String(active.tagName || '').toUpperCase();
+            return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+        };
+
+        const render = (fromPoll: boolean = false) => {
+            if (destroyed) return;
+            if (fromPoll && (state.testModal.visible || isEditingInput())) {
+                pendingRender = true;
+                return;
+            }
+            pendingRender = false;
+            const prevScrollTop = (rootEl.querySelector('.tools-scroll-container') as HTMLElement | null)?.scrollTop || 0;
+            const enabledCount = state.tools.filter(x => x.enabled).length;
+            const totalCount = state.tools.length;
+            const q = state.searchQuery.trim().toLowerCase();
+            const filteredTools = q
+                ? state.tools.filter(x => x.name.toLowerCase().includes(q) || (x.description || '').toLowerCase().includes(q))
+                : state.tools;
+
+            const statusText = state.running
+                ? `${escapeHtml(state.assignedProjectId)} @ :${state.port}`
+                : escapeHtml(tr('stopped'));
+
+            const connectBtnLabel = state.running
+                ? tr('disconnect_hub')
+                : (state.connecting ? tr('cancel') : tr('connect_hub'));
+
+            const rosterHtml = state.connectedEditors.map((ed) => {
+                const isSelf = ed.projectId === state.assignedProjectId;
+                return `
+                    <div class="roster-item ${isSelf ? 'is-current' : ''}">
+                        <div class="roster-item-top">
+                            <span class="roster-id font-mono">${escapeHtml(ed.projectId)}</span>
+                            ${isSelf ? '<span class="roster-this-badge">THIS EDITOR</span>' : ''}
+                            <span class="roster-ver font-mono">v${escapeHtml(ed.engineVersion)}</span>
+                            <span class="roster-tools font-mono">${ed.toolCount} tools</span>
+                        </div>
+                        <div class="roster-path font-mono">${escapeHtml(ed.projectPath)}</div>
+                    </div>`;
+            }).join('');
+
+            const toolsHtml = filteredTools.length === 0
+                ? `<div class="empty-search-state"><div class="empty-text">${escapeHtml(tr('no_tools_found'))}</div></div>`
+                : filteredTools.map((tool) => `
+                    <div class="tool-item-row ${tool.enabled ? '' : 'is-disabled'}">
+                        <div class="tool-checkbox-col">
+                            <input type="checkbox" data-tool-toggle="${escapeHtml(tool.name)}" data-tool-cat="${escapeHtml(tool.category)}" ${tool.enabled ? 'checked' : ''} />
+                        </div>
+                        <div class="tool-content-col">
+                            <div class="tool-name-line">
+                                <span class="tool-name-text font-mono">${escapeHtml(tool.name)}</span>
+                                <div class="tool-status-flex-group">
+                                    ${tool.enabled ? `<span class="pill-active">${escapeHtml(tr('enabled'))}</span>` : ''}
+                                    <button type="button" class="btn-tool-test" data-tool-test="${escapeHtml(tool.name)}">⚡ ${escapeHtml(tr('tool_test'))}</button>
+                                </div>
+                            </div>
+                            <div class="tool-desc-text">${escapeHtml(tool.description)}</div>
+                        </div>
+                    </div>`).join('');
+
+            const modalHtml = state.testModal.visible ? `
+                <div class="test-modal-backdrop" id="modalBackdrop">
+                    <div class="test-modal-dialog">
+                        <div class="test-modal-header">
+                            <div class="test-modal-title">
+                                <span class="test-modal-icon">⚡</span>
+                                <span class="test-modal-name font-mono">${escapeHtml(state.testModal.tool?.name || '')}</span>
+                            </div>
+                            <button type="button" class="test-modal-close-btn" id="btnCloseModal">&times;</button>
+                        </div>
+                        <div class="test-modal-body">
+                            <label class="endpoint-label">Arguments JSON (sent to ${escapeHtml(state.scopedUrl || `:${state.port}/mcp`)})</label>
+                            <textarea id="modalArgsInput" class="font-mono" style="width:100%;min-height:110px;background:#090c14;color:#f1f5f9;border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:8px;box-sizing:border-box;">${escapeHtml(state.testModal.paramsJson)}</textarea>
+                            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+                                <button type="button" class="pts-btn btn-primary" id="btnRunTest" ${state.testModal.running ? 'disabled' : ''}>${state.testModal.running ? escapeHtml(tr('executing')) : escapeHtml(tr('invoke'))}</button>
+                            </div>
+                            ${state.testModal.execMs !== null ? `<div style="font-size:11px;color:#94a3b8;margin-top:6px;">Duration: ${state.testModal.execMs}ms</div>` : ''}
+                            ${state.testModal.error ? `<div class="result-output-box error-box" style="margin-top:8px;"><pre class="result-pre">${escapeHtml(state.testModal.error)}</pre></div>` : ''}
+                            ${state.testModal.result ? `<div class="result-output-box success-box" style="margin-top:8px;"><pre class="result-pre">${escapeHtml(state.testModal.result)}</pre></div>` : ''}
+                        </div>
+                    </div>
+                </div>` : '';
+
+            rootEl.innerHTML = `
+                <div class="mcp-app">
+                    <header class="brand-header">
+                        <div class="brand-info">
+                            <div class="brand-badge">pTS</div>
+                            <div class="brand-details">
+                                <div class="brand-title-row">
+                                    <span class="brand-name">${escapeHtml(tr('brand_name'))}</span>
+                                    <span class="brand-tag">${escapeHtml(tr('brand_tag'))}</span>
+                                </div>
+                                <div class="brand-subtitle">${escapeHtml(tr('brand_slogan'))}</div>
+                            </div>
+                            <div class="status-pill ${state.running ? 'is-running' : 'is-stopped'}">
+                                <span class="status-dot"></span>
+                                <span class="status-text">${statusText}</span>
+                            </div>
+                        </div>
+                        <div class="brand-actions">
+                            <button class="header-action-btn ping-btn" id="btnPing" ${state.running ? '' : 'disabled'}>⚡ ${escapeHtml(state.pingStatus || tr('test_connection'))}</button>
+                            <select class="language-selector" id="langSelect">
+                                <option value="en" ${state.lang === 'en' ? 'selected' : ''}>English</option>
+                                <option value="zh" ${state.lang === 'zh' ? 'selected' : ''}>中文</option>
+                                <option value="vi" ${state.lang === 'vi' ? 'selected' : ''}>Tiếng Việt</option>
+                            </select>
+                        </div>
+                    </header>
+
+                    <nav class="tab-navigation">
+                        <button class="tab-button ${state.activeTab === 'server' ? 'active' : ''}" id="tabServer">⚙️ ${escapeHtml(tr('tab_server'))}</button>
+                        <button class="tab-button ${state.activeTab === 'tools' ? 'active' : ''}" id="tabTools">🧰 ${escapeHtml(tr('tab_tools'))} <span class="tab-counter">${enabledCount}/${totalCount}</span></button>
+                    </nav>
+
+                    <div class="tab-content" style="display:${state.activeTab === 'server' ? 'flex' : 'none'}">
+                        <section class="pts-card hero-status-card">
+                            <div class="hero-status-main">
+                                <div class="hero-status-indicator ${state.running ? 'online' : 'offline'}">
+                                    <div class="indicator-ring"></div><div class="indicator-core"></div>
+                                </div>
+                                <div class="hero-status-meta">
+                                    <div class="hero-state-title">${escapeHtml(state.running ? tr('hub_connected') : tr('hub_disconnected'))}</div>
+                                    <div class="hero-state-desc">
+                                        ${state.running
+                                            ? `2x Hub <strong>:${state.port}</strong> (PID ${state.hubPid}) &bull; ID: <strong class="font-mono">${escapeHtml(state.assignedProjectId)}</strong>`
+                                            : escapeHtml(state.lastError || 'Disconnected from shared 2x MCP Hub.')}
+                                    </div>
+                                </div>
+                                <div class="hero-status-toggle hero-actions-group">
+                                    <button class="pts-btn toggle-server-btn ${(state.running || state.connecting) ? 'btn-danger' : 'btn-primary'}" id="btnToggle">${escapeHtml(connectBtnLabel)}</button>
+                                    ${state.running ? `<button class="pts-btn btn-secondary restart-hub-btn" id="btnRestartHub">↻ ${escapeHtml(tr('restart_hub'))}</button>` : ''}
+                                </div>
+                            </div>
+                            <div class="hero-stats-grid">
+                                <div class="stat-cell"><div class="stat-label">${escapeHtml(tr('port'))}</div><div class="stat-value font-mono">${state.port}</div></div>
+                                <div class="stat-cell"><div class="stat-label">${escapeHtml(tr('connected_editors'))}</div><div class="stat-value font-mono">${state.clients}</div></div>
+                                <div class="stat-cell"><div class="stat-label">${escapeHtml(tr('available_tools'))}</div><div class="stat-value font-mono">${enabledCount} / ${totalCount}</div></div>
+                                <div class="stat-cell"><div class="stat-label">${escapeHtml(tr('project_id'))}</div><div class="stat-value font-mono">${escapeHtml(state.assignedProjectId || '-')}</div></div>
+                            </div>
+                        </section>
+
+                        ${state.running ? `
+                        <section class="pts-card">
+                            <div class="card-header"><h3>${escapeHtml(tr('connection_info'))}</h3><span class="endpoint-badge">MULTI-PROJECT 2x HUB</span></div>
+                            <div class="endpoint-group">
+                                <div class="endpoint-field">
+                                    <label class="endpoint-label">${escapeHtml(tr('scoped_url'))} <span class="scoped-badge">PINNED</span></label>
+                                    <div class="endpoint-input-box">
+                                        <input type="text" class="endpoint-input font-mono" value="${escapeHtml(state.scopedUrl)}" readonly />
+                                        <button class="pts-btn btn-secondary copy-btn ${state.copyScopedOk ? 'copied' : ''}" id="btnCopyScoped">${escapeHtml(state.copyScopedOk ? tr('copied') : tr('copy'))}</button>
+                                    </div>
+                                </div>
+                                <div class="endpoint-field" style="margin-top:8px;">
+                                    <label class="endpoint-label">${escapeHtml(tr('http_url'))}</label>
+                                    <div class="endpoint-input-box">
+                                        <input type="text" class="endpoint-input font-mono" value="${escapeHtml(state.httpUrl)}" readonly />
+                                        <button class="pts-btn btn-secondary copy-btn ${state.copyBaseOk ? 'copied' : ''}" id="btnCopyBase">${escapeHtml(state.copyBaseOk ? tr('copied') : tr('copy'))}</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+                        <section class="pts-card">
+                            <div class="card-header"><h3>${escapeHtml(tr('connected_editors'))} (${state.connectedEditors.length})</h3><span class="endpoint-badge">2x HUB ROSTER</span></div>
+                            <div class="roster-list">${rosterHtml}</div>
+                        </section>` : ''}
+
+                        <section class="pts-card">
+                            <div class="card-header"><h3>${escapeHtml(tr('server_settings'))}</h3></div>
+                            <div class="settings-form">
+                                <div class="setting-row">
+                                    <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('project_id'))}</div><div class="setting-subtitle">${escapeHtml(tr('project_id_desc'))}</div></div>
+                                    <div class="setting-control"><input type="text" id="inputProjectId" class="project-id-input font-mono" value="${escapeHtml(state.projectIdSetting)}" placeholder="${escapeHtml(state.assignedProjectId || 'auto')}" /></div>
+                                </div>
+                                <div class="setting-row">
+                                    <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('port'))}</div><div class="setting-subtitle">Shared 2x Hub MCP port (default 3122)</div></div>
+                                    <div class="setting-control"><input type="number" id="inputPort" class="project-id-input font-mono" min="1024" max="65535" value="${state.port}" ${state.running ? 'disabled' : ''} /></div>
+                                </div>
+                                <div class="setting-row">
+                                    <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('auto_start'))}</div></div>
+                                    <div class="setting-control"><input type="checkbox" id="inputAutoStart" ${state.autoStart ? 'checked' : ''} /></div>
+                                </div>
+                                <div class="setting-row">
+                                    <div class="setting-desc"><div class="setting-title">${escapeHtml(tr('debug_log'))}</div></div>
+                                    <div class="setting-control"><input type="checkbox" id="inputDebugLog" ${state.debugLog ? 'checked' : ''} /></div>
+                                </div>
+                            </div>
+                            <div class="card-footer">
+                                <button class="pts-btn btn-primary" id="btnSaveSettings" ${state.settingsChanged ? '' : 'disabled'}>${escapeHtml(tr('save_settings'))}</button>
+                            </div>
+                        </section>
+                    </div>
+
+                    <div class="tab-content" style="display:${state.activeTab === 'tools' ? 'flex' : 'none'}">
+                        <section class="pts-card tool-registry-card">
+                            <div class="tool-registry-sticky-header">
+                                <div class="tool-registry-header">
+                                    <div class="registry-title-block"><h3>${escapeHtml(tr('tool_management'))} (${enabledCount}/${totalCount})</h3></div>
+                                    <div class="registry-actions">
+                                        <button class="pts-btn btn-sm btn-secondary" id="btnEnableAll">${escapeHtml(tr('select_all'))}</button>
+                                        <button class="pts-btn btn-sm btn-secondary" id="btnDisableAll">${escapeHtml(tr('deselect_all'))}</button>
+                                    </div>
+                                </div>
+                                <div class="search-bar-row">
+                                    <input type="text" id="inputSearch" class="search-input" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(tr('search_placeholder'))}" />
+                                </div>
+                            </div>
+                            <div class="tools-scroll-container"><div class="tool-list">${toolsHtml}</div></div>
+                        </section>
+                    </div>
+                    ${modalHtml}
+                </div>
+            `;
+
+            const toolsScroll = rootEl.querySelector('.tools-scroll-container') as HTMLElement | null;
+            if (toolsScroll && prevScrollTop > 0) {
+                toolsScroll.scrollTop = prevScrollTop;
+            }
+
+            bindEvents();
+        };
+
+        const bindEvents = () => {
+            const byId = (id: string) => rootEl.querySelector(`#${id}`) as HTMLElement | null;
+
+            byId('tabServer')?.addEventListener('click', () => { state.activeTab = 'server'; render(); });
+            byId('tabTools')?.addEventListener('click', () => { state.activeTab = 'tools'; loadTools(); render(); });
+
+            byId('langSelect')?.addEventListener('change', (e: any) => {
+                state.lang = e.target.value;
+                if (typeof localStorage !== 'undefined') localStorage.setItem('pts-mcp-2x-lang', state.lang);
+                render();
+            });
+
+            byId('btnToggle')?.addEventListener('click', async () => {
+                if (state.running || state.connecting) {
+                    await ipcMain('stop-server').catch(() => {});
+                } else {
+                    await ipcMain('update-settings', {
+                        port: state.port,
+                        projectId: state.projectIdSetting,
+                        autoStart: state.autoStart,
+                        enableDebugLog: state.debugLog,
+                        maxConnections: state.maxConnections
+                    }).catch(() => {});
+                    await ipcMain('start-server').catch((err) => { state.lastError = err?.message || String(err); });
+                }
+                await refreshStatus(false);
+            });
+
+            byId('btnRestartHub')?.addEventListener('click', async () => {
+                await ipcMain('restart-hub').catch(() => {});
+                await refreshStatus(false);
+            });
+
+            byId('btnPing')?.addEventListener('click', async () => {
+                state.pingStatus = '...';
+                render();
+                try {
+                    const res = await fetch(`http://127.0.0.1:${state.port}/health`);
+                    const data = await res.json();
+                    state.pingStatus = `2x Hub OK (PID ${data.hubPid} · ${data.connectedEditorCount} Editors)`;
+                } catch {
+                    state.pingStatus = 'Offline';
+                }
+                render();
+                setTimeout(() => { state.pingStatus = null; if (!destroyed) render(); }, 3500);
+            });
+
+            byId('btnCopyScoped')?.addEventListener('click', async () => {
+                if (await copyToClipboard(state.scopedUrl)) {
+                    state.copyScopedOk = true;
+                    render();
+                    setTimeout(() => { state.copyScopedOk = false; if (!destroyed) render(); }, 1800);
+                }
+            });
+
+            byId('btnCopyBase')?.addEventListener('click', async () => {
+                if (await copyToClipboard(state.httpUrl)) {
+                    state.copyBaseOk = true;
+                    render();
+                    setTimeout(() => { state.copyBaseOk = false; if (!destroyed) render(); }, 1800);
+                }
+            });
+
+            const schedulePendingFlush = () => {
+                setTimeout(() => {
+                    if (!destroyed && pendingRender && !state.testModal.visible && !isEditingInput()) {
+                        render(false);
+                    }
+                }, 150);
+            };
+
+            const markDirty = () => { state.settingsChanged = true; const btn = byId('btnSaveSettings') as HTMLButtonElement | null; if (btn) btn.disabled = false; };
+            byId('inputProjectId')?.addEventListener('input', (e: any) => { state.projectIdSetting = e.target.value; markDirty(); });
+            byId('inputProjectId')?.addEventListener('blur', schedulePendingFlush);
+            byId('inputPort')?.addEventListener('input', (e: any) => { state.port = Number(e.target.value) || 3122; markDirty(); });
+            byId('inputPort')?.addEventListener('blur', schedulePendingFlush);
+            byId('inputAutoStart')?.addEventListener('change', (e: any) => { state.autoStart = Boolean(e.target.checked); markDirty(); });
+            byId('inputDebugLog')?.addEventListener('change', (e: any) => { state.debugLog = Boolean(e.target.checked); markDirty(); });
+
+            byId('btnSaveSettings')?.addEventListener('click', async () => {
+                await ipcMain('update-settings', {
+                    port: state.port,
+                    projectId: state.projectIdSetting,
+                    autoStart: state.autoStart,
+                    enableDebugLog: state.debugLog,
+                    maxConnections: state.maxConnections
+                }).catch(() => {});
+                state.settingsChanged = false;
+                await refreshStatus(false);
+            });
+
+            byId('inputSearch')?.addEventListener('input', (e: any) => {
+                state.searchQuery = e.target.value;
+                render();
+                const inp = byId('inputSearch') as HTMLInputElement | null;
+                if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+            });
+            byId('inputSearch')?.addEventListener('blur', schedulePendingFlush);
+
+            byId('btnEnableAll')?.addEventListener('click', async () => {
+                state.tools.forEach(x => { x.enabled = true; });
+                await ipcMain('updateToolStatusBatch', state.tools.map(x => ({ category: x.category, name: x.name, enabled: true }))).catch(() => {});
+                render();
+            });
+
+            byId('btnDisableAll')?.addEventListener('click', async () => {
+                state.tools.forEach(x => { x.enabled = false; });
+                await ipcMain('updateToolStatusBatch', state.tools.map(x => ({ category: x.category, name: x.name, enabled: false }))).catch(() => {});
+                render();
+            });
+
+            rootEl.querySelectorAll('[data-tool-toggle]').forEach((el) => {
+                el.addEventListener('change', async (e: any) => {
+                    const name = el.getAttribute('data-tool-toggle') || '';
+                    const cat = el.getAttribute('data-tool-cat') || '';
+                    const enabled = Boolean(e.target.checked);
+                    const item = state.tools.find(x => x.name === name);
+                    if (item) item.enabled = enabled;
+                    await ipcMain('updateToolStatus', cat, name, enabled).catch(() => {});
+                    render();
+                });
+            });
+
+            rootEl.querySelectorAll('[data-tool-test]').forEach((el) => {
+                el.addEventListener('click', () => {
+                    const name = el.getAttribute('data-tool-test') || '';
+                    const tool = state.tools.find(x => x.name === name) || null;
+                    const firstAction = tool?.inputSchema?.properties?.action?.enum?.[0];
+                    state.testModal = {
+                        visible: true,
+                        tool,
+                        paramsJson: JSON.stringify(firstAction ? { action: firstAction } : {}, null, 2),
+                        running: false,
+                        result: '',
+                        error: '',
+                        execMs: null
                     };
+                    render();
+                });
+            });
 
-                    // Language state - English default
-                    const currentLanguage = ref(
-                        (typeof localStorage !== 'undefined' && localStorage.getItem('pts-mcp-language')) || 'en'
-                    );
-
-                    const t = (key: string): string => {
-                        const dict = translations[currentLanguage.value] || translations['en'] || {};
-                        return dict[key] || key;
-                    };
-
-                    const switchLanguage = (lang: string) => {
-                        currentLanguage.value = lang;
-                        if (typeof localStorage !== 'undefined') {
-                            localStorage.setItem('pts-mcp-language', lang);
+            byId('btnCloseModal')?.addEventListener('click', () => { state.testModal.visible = false; pendingRender = false; render(); });
+            byId('modalArgsInput')?.addEventListener('input', (e: any) => { state.testModal.paramsJson = e.target.value; });
+            byId('btnRunTest')?.addEventListener('click', async () => {
+                if (!state.testModal.tool) return;
+                state.testModal.running = true;
+                state.testModal.result = '';
+                state.testModal.error = '';
+                const start = Date.now();
+                render();
+                try {
+                    const args = JSON.parse(state.testModal.paramsJson || '{}');
+                    const endpoint = state.scopedUrl || `http://127.0.0.1:${state.port}/mcp`;
+                    let out: any;
+                    let httpOk = false;
+                    let rpc: any = null;
+                    try {
+                        const res = await fetch(endpoint, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name: state.testModal.tool.name, arguments: args } })
+                        });
+                        rpc = await res.json();
+                        httpOk = true;
+                    } catch {
+                        out = await ipcMain('executeTool', state.testModal.tool.name, args);
+                    }
+                    if (httpOk) {
+                        const text = rpc?.result?.content?.[0]?.text;
+                        if (typeof text === 'string') {
+                            try { out = JSON.parse(text); } catch { out = text; }
+                        } else {
+                            out = rpc;
                         }
-                    };
+                    }
+                    state.testModal.result = typeof out === 'string' ? out : JSON.stringify(out, null, 2);
+                } catch (err: any) {
+                    state.testModal.error = err?.message || String(err);
+                } finally {
+                    state.testModal.running = false;
+                    state.testModal.execMs = Date.now() - start;
+                    render();
+                }
+            });
+        };
 
-                    // ==================== Reactive State ====================
-                    const activeTab = ref('server');
-                    const serverRunning = ref(false);
-                    const serverConnecting = ref(false);
-                    const connectedClients = ref(0);
-                    const httpUrl = ref('');
-                    const scopedUrl = ref('');
-                    const assignedProjectId = ref('');
-                    const currentProjectPath = ref('');
-                    const hubPid = ref(0);
-                    const connectedEditors = ref<RosterEditorItem[]>([]);
-                    const lastHubError = ref<string | null>(null);
-                    const isProcessing = ref(false);
-                    const isRestartingHub = ref(false);
-                    const copySuccess = ref(false);
-                    const copyScopedSuccess = ref(false);
-                    const pingStatus = ref<string | null>(null);
-                    const searchQuery = ref('');
+        render();
+        refreshStatus(true);
+        loadTools();
+        pollTimer = setInterval(() => refreshStatus(false), 2000);
 
-                    const settings = ref<ServerSettings>({
-                        port: 3121,
-                        projectId: '',
-                        autoStart: false,
-                        debugLog: false,
-                        maxConnections: 10
-                    });
-
-                    const availableTools = ref<ToolConfig[]>([]);
-                    const toolCategories = ref<string[]>([]);
-                    const settingsChanged = ref(false);
-
-                    // Computed properties
-                    const statusClass = computed(() => ({
-                        'status-running': serverRunning.value,
-                        'status-stopped': !serverRunning.value
-                    }));
-                    
-                    const totalTools = computed(() => availableTools.value.length);
-                    const enabledTools = computed(() => availableTools.value.filter(t => t.enabled).length);
-                    const disabledTools = computed(() => totalTools.value - enabledTools.value);
-
-                    const filteredTotalCount = computed(() => {
-                        if (!searchQuery.value || !searchQuery.value.trim()) {
-                            return availableTools.value.length;
-                        }
-                        const q = searchQuery.value.trim().toLowerCase();
-                        return availableTools.value.filter(t =>
-                            t.name.toLowerCase().includes(q) ||
-                            (t.description && t.description.toLowerCase().includes(q))
-                        ).length;
-                    });
-
-                    // Methods
-                    const switchTab = (tabName: string) => {
-                        activeTab.value = tabName;
-                        if (tabName === 'tools') {
-                            loadToolManagerState();
-                        }
-                    };
-                    
-                    const toggleServer = async () => {
-                        if (isProcessing.value) return;
-                        isProcessing.value = true;
-                        try {
-                            if (serverRunning.value || serverConnecting.value) {
-                                await Editor.Message.request(EXTENSION_NAME, 'stop-server');
-                            } else {
-                                const currentSettings = {
-                                    port: settings.value.port,
-                                    projectId: settings.value.projectId,
-                                    autoStart: settings.value.autoStart,
-                                    enableDebugLog: settings.value.debugLog,
-                                    maxConnections: settings.value.maxConnections
-                                };
-                                await Editor.Message.request(EXTENSION_NAME, 'update-settings', currentSettings);
-                                await Editor.Message.request(EXTENSION_NAME, 'start-server');
-                            }
-                            console.log('[Vue App] Hub connection toggled');
-                        } catch (error) {
-                            console.error('[Vue App] Failed to toggle Hub connection:', error);
-                        } finally {
-                            isProcessing.value = false;
-                        }
-                    };
-
-                    const restartHub = async () => {
-                        if (isRestartingHub.value) return;
-                        isRestartingHub.value = true;
-                        try {
-                            await Editor.Message.request(EXTENSION_NAME, 'restart-hub');
-                            console.log('[Vue App] Hub daemon restarted');
-                        } catch (error) {
-                            console.error('[Vue App] Failed to restart Hub daemon:', error);
-                        } finally {
-                            isRestartingHub.value = false;
-                        }
-                    };
-
-                    const testHealth = async () => {
-                        pingStatus.value = '...';
-                        try {
-                            const port = settings.value.port || 3121;
-                            const res = await fetch(`http://127.0.0.1:${port}/health`);
-                            if (res.ok) {
-                                const data = await res.json();
-                                const edCount = data.connectedEditorCount ?? 1;
-                                pingStatus.value = `Hub Online (PID ${data.hubPid || '?'} · ${edCount} Editor${edCount === 1 ? '' : 's'} · ${data.intentTools || data.tools || 16} APIs)`;
-                            } else {
-                                pingStatus.value = `HTTP ${res.status}`;
-                            }
-                        } catch (e) {
-                            pingStatus.value = 'Offline';
-                        }
-                        setTimeout(() => {
-                            pingStatus.value = null;
-                        }, 4000);
-                    };
-                    
-                    const saveSettings = async () => {
-                        try {
-                            const settingsData = {
-                                port: settings.value.port,
-                                projectId: settings.value.projectId,
-                                autoStart: settings.value.autoStart,
-                                enableDebugLog: settings.value.debugLog,
-                                maxConnections: settings.value.maxConnections
-                            };
-                            
-                            const result = await Editor.Message.request(EXTENSION_NAME, 'update-settings', settingsData);
-                            console.log('[Vue App] Save settings result:', result);
-                            settingsChanged.value = false;
-                        } catch (error) {
-                            console.error('[Vue App] Failed to save settings:', error);
-                        }
-                    };
-                    
-                    const copyUrl = async () => {
-                        try {
-                            const target = httpUrl.value || `http://127.0.0.1:${settings.value.port}/mcp`;
-                            await navigator.clipboard.writeText(target);
-                            copySuccess.value = true;
-                            setTimeout(() => { copySuccess.value = false; }, 2000);
-                        } catch (error) {
-                            console.error('[Vue App] Failed to copy URL:', error);
-                        }
-                    };
-
-                    const copyScopedUrl = async () => {
-                        try {
-                            const target = scopedUrl.value || httpUrl.value || `http://127.0.0.1:${settings.value.port}/mcp`;
-                            await navigator.clipboard.writeText(target);
-                            copyScopedSuccess.value = true;
-                            setTimeout(() => { copyScopedSuccess.value = false; }, 2000);
-                        } catch (error) {
-                            console.error('[Vue App] Failed to copy scoped URL:', error);
-                        }
-                    };
-                    
-                    const loadToolManagerState = async () => {
-                        try {
-                            const result = await Editor.Message.request(EXTENSION_NAME, 'getToolManagerState');
-                            if (result && result.success) {
-                                availableTools.value = result.availableTools || [];
-                                const categories = new Set(availableTools.value.map(tool => tool.category));
-                                toolCategories.value = Array.from(categories);
-                            }
-                        } catch (error) {
-                            console.error('[Vue App] Failed to load tool manager state:', error);
-                        }
-                    };
-                    
-                    const updateToolStatus = async (category: string, name: string, enabled: boolean) => {
-                        try {
-                            const toolIndex = availableTools.value.findIndex(t => t.category === category && t.name === name);
-                            if (toolIndex !== -1) {
-                                availableTools.value[toolIndex].enabled = enabled;
-                                availableTools.value = [...availableTools.value];
-                            }
-                            
-                            const result = await Editor.Message.request(EXTENSION_NAME, 'updateToolStatus', category, name, enabled);
-                            if (!result || !result.success) {
-                                if (toolIndex !== -1) {
-                                    availableTools.value[toolIndex].enabled = !enabled;
-                                    availableTools.value = [...availableTools.value];
-                                }
-                            }
-                        } catch (error) {
-                            const toolIndex = availableTools.value.findIndex(t => t.category === category && t.name === name);
-                            if (toolIndex !== -1) {
-                                availableTools.value[toolIndex].enabled = !enabled;
-                                availableTools.value = [...availableTools.value];
-                            }
-                            console.error('[Vue App] Failed to update tool status:', error);
-                        }
-                    };
-                    
-                    const selectAllTools = async () => {
-                        try {
-                            availableTools.value.forEach(tool => tool.enabled = true);
-                            await saveChanges();
-                        } catch (error) {
-                            console.error('[Vue App] Failed to select all tools:', error);
-                        }
-                    };
-                    
-                    const deselectAllTools = async () => {
-                        try {
-                            availableTools.value.forEach(tool => tool.enabled = false);
-                            await saveChanges();
-                        } catch (error) {
-                            console.error('[Vue App] Failed to deselect all tools:', error);
-                        }
-                    };
-                    
-                    const saveChanges = async () => {
-                        try {
-                            const updates = availableTools.value.map(tool => ({
-                                category: String(tool.category),
-                                name: String(tool.name),
-                                enabled: Boolean(tool.enabled)
-                            }));
-                            
-                            await Editor.Message.request(EXTENSION_NAME, 'updateToolStatusBatch', updates);
-                        } catch (error) {
-                            console.error('[Vue App] Failed to save tool changes:', error);
-                        }
-                    };
-                    
-                    const toggleCategoryTools = async (category: string, enabled: boolean) => {
-                        try {
-                            availableTools.value.forEach(tool => {
-                                if (tool.category === category) {
-                                    tool.enabled = enabled;
-                                }
-                            });
-                            await saveChanges();
-                        } catch (error) {
-                            console.error('[Vue App] Failed to toggle category tools:', error);
-                        }
-                    };
-                    
-                    const getToolsByCategory = (category: string) => {
-                        let tools = availableTools.value.filter(tool => tool.category === category);
-                        if (searchQuery.value && searchQuery.value.trim()) {
-                            const q = searchQuery.value.trim().toLowerCase();
-                            tools = tools.filter(t =>
-                                t.name.toLowerCase().includes(q) ||
-                                (t.description && t.description.toLowerCase().includes(q))
-                            );
-                        }
-                        return tools;
-                    };
-
-                    const getCategoryToolCount = (category: string) => {
-                        return availableTools.value.filter(tool => tool.category === category).length;
-                    };
-
-                    const getCategoryEnabledCount = (category: string) => {
-                        return availableTools.value.filter(tool => tool.category === category && tool.enabled).length;
-                    };
-                    
-                    const getCategoryDisplayName = (category: string): string => {
-                        return t('cat_' + category);
-                    };
-
-                    watch(settings, () => {
-                        settingsChanged.value = true;
-                    }, { deep: true });
-
-                    let statusPollTimer: ReturnType<typeof setInterval> | null = null;
-
-                    const applyServerStatus = (result: any) => {
-                        if (!result) return;
-                        serverRunning.value = Boolean(result.running);
-                        serverConnecting.value = Boolean(result.connecting);
-                        connectedClients.value = result.clients || (Array.isArray(result.connectedEditors) ? result.connectedEditors.length : 0);
-                        hubPid.value = result.hubPid || 0;
-                        assignedProjectId.value = result.projectId || '';
-                        currentProjectPath.value = result.projectPath || '';
-                        connectedEditors.value = Array.isArray(result.connectedEditors) ? result.connectedEditors : [];
-                        lastHubError.value = result.lastError || null;
-                        httpUrl.value = result.running ? (result.baseUrl || `http://127.0.0.1:${result.port}/mcp`) : '';
-                        scopedUrl.value = result.running ? (result.scopedUrl || httpUrl.value) : '';
-                    };
-
-                    onMounted(async () => {
-                        await loadToolManagerState();
-                        
-                        try {
-                            const serverStatus = await Editor.Message.request(EXTENSION_NAME, 'get-server-status');
-                            if (serverStatus && serverStatus.settings) {
-                                settings.value = {
-                                    port: serverStatus.settings.port || 3121,
-                                    projectId: serverStatus.settings.projectId || '',
-                                    autoStart: serverStatus.settings.autoStart || false,
-                                    debugLog: serverStatus.settings.enableDebugLog || false,
-                                    maxConnections: serverStatus.settings.maxConnections || 10
-                                };
-                                settingsChanged.value = false;
-                            } else if (serverStatus && serverStatus.port) {
-                                settings.value.port = serverStatus.port;
-                            }
-                            applyServerStatus(serverStatus);
-                        } catch (error) {
-                            console.error('[Vue App] Failed to get server status:', error);
-                        }
-                        
-                        statusPollTimer = setInterval(async () => {
-                            try {
-                                const result = await Editor.Message.request(EXTENSION_NAME, 'get-server-status');
-                                applyServerStatus(result);
-                            } catch (error) {
-                                // Silent retry
-                            }
-                        }, 2000);
-                    });
-
-                    onUnmounted(() => {
-                        if (statusPollTimer) {
-                            clearInterval(statusPollTimer);
-                            statusPollTimer = null;
-                        }
-                    });
-                    
-                    // ==================== Test Modal State ====================
-                    const testModal = ref<TestModalState>({
-                        visible: false,
-                        mode: 'default',
-                        tool: null,
-                        properties: [],
-                        params: {},
-                        isRunning: false,
-                        result: null,
-                        error: null,
-                        execTime: null
-                    });
-
-                    const openTestModal = (tool: ToolConfig) => {
-                        const properties = parseToolProperties(tool.inputSchema);
-                        const params = createDefaultParams(properties);
-
-                        testModal.value = {
-                            visible: true,
-                            mode: 'default',
-                            tool: tool,
-                            properties: properties,
-                            params: params,
-                            isRunning: false,
-                            result: null,
-                            error: null,
-                            execTime: null
-                        };
-                    };
-
-                    const closeTestModal = () => {
-                        testModal.value.visible = false;
-                        testModal.value.tool = null;
-                        testModal.value.result = null;
-                        testModal.value.error = null;
-                    };
-
-                    const switchToManualMode = () => {
-                        testModal.value.mode = 'manual';
-                    };
-
-                    const switchToDefaultMode = () => {
-                        testModal.value.mode = 'default';
-                    };
-
-                    const executeViaStreamableHttp = async (tool: ToolConfig, cleanArgs: any): Promise<any> => {
-                        const port = settings.value.port || 3121;
-                        const endpoint = scopedUrl.value || (
-                            assignedProjectId.value
-                                ? `http://127.0.0.1:${port}/mcp/${encodeURIComponent(assignedProjectId.value)}`
-                                : `http://127.0.0.1:${port}/mcp`
-                        );
-
-                        const rpcBody = {
-                            jsonrpc: '2.0',
-                            id: Date.now(),
-                            method: 'tools/call',
-                            params: {
-                                name: tool.name,
-                                arguments: cleanArgs
-                            }
-                        };
-
-                        try {
-                            const response = await fetch(endpoint, {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json',
-                                    'Accept': 'application/json'
-                                },
-                                body: JSON.stringify(rpcBody)
-                            });
-
-                            if (!response.ok) {
-                                throw new Error(`Streamable HTTP ${response.status} ${response.statusText}`);
-                            }
-
-                            const jsonRpcRes = await response.json();
-                            if (jsonRpcRes.error) {
-                                throw new Error(jsonRpcRes.error.message || JSON.stringify(jsonRpcRes.error));
-                            }
-
-                            let outputResult: any = jsonRpcRes.result;
-                            if (outputResult && Array.isArray(outputResult.content) && outputResult.content[0]?.text) {
-                                try {
-                                    outputResult = JSON.parse(outputResult.content[0].text);
-                                } catch {
-                                    outputResult = outputResult.content[0].text;
-                                }
-                            }
-                            return outputResult;
-                        } catch (fetchErr: any) {
-                            const isConnError = fetchErr.message && (
-                                fetchErr.message.includes('fetch') ||
-                                fetchErr.message.includes('Network') ||
-                                fetchErr.message.includes('ECONNREFUSED') ||
-                                fetchErr.message.includes('Failed to fetch')
-                            );
-                            if (isConnError) {
-                                console.warn(`[Streamable HTTP] Server offline at ${endpoint}, falling back to Editor IPC`);
-                                return await Editor.Message.request(EXTENSION_NAME, 'executeTool', tool.name, cleanArgs, tool.category);
-                            }
-                            throw fetchErr;
-                        }
-                    };
-
-                    const runQuickTest = async () => {
-                        if (!testModal.value.tool) return;
-                        const tool = testModal.value.tool;
-                        testModal.value.isRunning = true;
-                        testModal.value.result = null;
-                        testModal.value.error = null;
-                        testModal.value.execTime = null;
-
-                        const startTime = Date.now();
-                        try {
-                            const cleanArgs = prepareCallArgs(testModal.value.properties, testModal.value.params);
-                            console.log(`[TestModal] Quick executing via Streamable HTTP: ${tool.name}`, cleanArgs);
-                            const res = await executeViaStreamableHttp(tool, cleanArgs);
-                            testModal.value.execTime = Date.now() - startTime;
-                            testModal.value.result = res;
-                        } catch (err: any) {
-                            testModal.value.execTime = Date.now() - startTime;
-                            testModal.value.error = err?.message || String(err);
-                            console.error(`[TestModal] Execution failed:`, err);
-                        } finally {
-                            testModal.value.isRunning = false;
-                        }
-                    };
-
-                    const invokeManualTool = async () => {
-                        if (!testModal.value.tool) return;
-                        const tool = testModal.value.tool;
-                        testModal.value.isRunning = true;
-                        testModal.value.result = null;
-                        testModal.value.error = null;
-                        testModal.value.execTime = null;
-
-                        const startTime = Date.now();
-                        try {
-                            const cleanArgs = prepareCallArgs(testModal.value.properties, testModal.value.params);
-                            console.log(`[TestModal] Manual invoking via Streamable HTTP: ${tool.name}`, cleanArgs);
-                            const res = await executeViaStreamableHttp(tool, cleanArgs);
-                            testModal.value.execTime = Date.now() - startTime;
-                            testModal.value.result = res;
-                        } catch (err: any) {
-                            testModal.value.execTime = Date.now() - startTime;
-                            testModal.value.error = err?.message || String(err);
-                            console.error(`[TestModal] Manual execution failed:`, err);
-                        } finally {
-                            testModal.value.isRunning = false;
-                        }
-                    };
-
-                    const formatResult = (val: any): string => {
-                        if (val === null || val === undefined) return '';
-                        if (typeof val === 'string') return val;
-                        try {
-                            return JSON.stringify(val, null, 2);
-                        } catch {
-                            return String(val);
-                        }
-                    };
-
-                    return {
-                        // i18n
-                        currentLanguage,
-                        t,
-                        switchLanguage,
-
-                        // Data
-                        activeTab,
-                        serverRunning,
-                        serverConnecting,
-                        connectedClients,
-                        httpUrl,
-                        scopedUrl,
-                        assignedProjectId,
-                        currentProjectPath,
-                        hubPid,
-                        connectedEditors,
-                        lastHubError,
-                        isProcessing,
-                        isRestartingHub,
-                        copySuccess,
-                        copyScopedSuccess,
-                        pingStatus,
-                        searchQuery,
-                        settings,
-                        availableTools,
-                        toolCategories,
-                        settingsChanged,
-                        testModal,
-
-                        // Computed
-                        statusClass,
-                        totalTools,
-                        enabledTools,
-                        disabledTools,
-                        filteredTotalCount,
-
-                        // Methods
-                        switchTab,
-                        toggleServer,
-                        restartHub,
-                        testHealth,
-                        saveSettings,
-                        copyUrl,
-                        copyScopedUrl,
-                        loadToolManagerState,
-                        updateToolStatus,
-                        selectAllTools,
-                        deselectAllTools,
-                        saveChanges,
-                        toggleCategoryTools,
-                        getToolsByCategory,
-                        getCategoryToolCount,
-                        getCategoryEnabledCount,
-                        getCategoryDisplayName,
-
-                        // Tester Methods
-                        openTestModal,
-                        closeTestModal,
-                        switchToManualMode,
-                        switchToDefaultMode,
-                        runQuickTest,
-                        invokeManualTool,
-                        formatResult
-                    };
-                },
-                template: readFileSync(join(__dirname, '../../../static/template/vue/mcp-server-app.html'), 'utf-8'),
-            }));
-            
-            app.mount(this.$.app);
-            panelDataMap.set(this, app);
-            
-            console.log('[pTS MCP Panel] Vue3 app mounted successfully');
-        }
+        panelControllers.set(this, {
+            destroy: () => {
+                destroyed = true;
+                if (pollTimer) clearInterval(pollTimer);
+            }
+        });
     },
-    beforeClose() { },
+
     close() {
-        const app = panelDataMap.get(this);
-        if (app) {
-            app.unmount();
-        }
-    },
+        const ctrl = panelControllers.get(this);
+        if (ctrl) ctrl.destroy();
+    }
 });

@@ -1,12 +1,13 @@
+import * as path from 'path';
 import { MCPServerSettings, ServerStatus, ToolDefinition } from './types';
 import { EditorToolRuntime } from './editor-runtime';
 import { EditorHubClient } from './hub/editor-client';
 import { ConnectedEditorSummary, DEFAULT_HUB_PORTS } from './hub/protocol';
+import { findSystemNodeBinary } from './utils/chromium-checker';
 
 /**
- * Facade managing the in-editor ToolRuntime + connection to the shared detached
- * 3x MCP Hub Daemon. Preserves MCPServer.getInstance() compatibility for internal
- * callers like BatchTools and PrefabTools.
+ * Facade managing the Creator 2.4.x EditorToolRuntime + connection to the shared
+ * detached 2x MCP Hub Daemon (port 3122).
  */
 export class MCPServer {
     private static instance: MCPServer | null = null;
@@ -20,15 +21,21 @@ export class MCPServer {
         this.runtime = new EditorToolRuntime(settings);
 
         const identity = this.runtime.getProjectIdentity();
+        // Prefer system Node >= 18 if available, else Creator's Electron binary with ELECTRON_RUN_AS_NODE=1
+        // (hub-daemon.ts is 100% Node 12.18+ compatible so both work identically!).
+        const nodeExecPath = findSystemNodeBinary() || process.execPath;
+
         this.hubClient = new EditorHubClient(
             {
-                engineFamily: '3x',
-                port: settings.port || DEFAULT_HUB_PORTS['3x'],
+                engineFamily: '2x',
+                port: settings.port || DEFAULT_HUB_PORTS['2x'],
                 requestedProjectId: settings.projectId,
                 projectPath: identity.projectPath,
                 projectUuid: identity.projectUuid,
                 engineVersion: identity.engineVersion,
                 extensionVersion: identity.extensionVersion,
+                daemonEntryPath: path.join(__dirname, 'hub', 'hub-daemon.js'),
+                nodeExecPath,
                 enableDebugLog: settings.enableDebugLog
             },
             {
@@ -51,6 +58,7 @@ export class MCPServer {
 
     public stop(): void {
         this.hubClient.disconnect();
+        this.runtime.dispose();
     }
 
     public async restartHub(): Promise<void> {
@@ -78,7 +86,7 @@ export class MCPServer {
         this.settings = { ...this.settings, ...settings };
         this.runtime.updateSettings(this.settings);
         this.hubClient.updateConfig({
-            port: this.settings.port || DEFAULT_HUB_PORTS['3x'],
+            port: this.settings.port || DEFAULT_HUB_PORTS['2x'],
             requestedProjectId: this.settings.projectId,
             enableDebugLog: this.settings.enableDebugLog
         });

@@ -1,1605 +1,496 @@
 import { ToolDefinition, ToolResponse } from '../types';
-import { isNexusAvailable } from '../utils/nexus-checker';
 import { isChromiumAvailable } from '../utils/chromium-checker';
-import { isEcsAvailable } from '../utils/ecs-checker';
-import { isPtsAssetAvailable } from '../utils/pts-asset-checker';
+import { HeadlessEditTools } from './headless-edit-tools';
 
+/**
+ * Unified Intent Dispatcher for Cocos Creator 2.4.x.
+ * Keeps exact tool-name parity with the 3x branch (16 core tools + conditional browser_manage)
+ * while wiring every action cleanly without broken/unimplemented stubs.
+ */
 export class IntentDispatcher {
     private tools: Record<string, any>;
-    private toolMap: Map<string, any> = new Map();
 
     constructor(tools: Record<string, any>) {
         this.tools = tools;
-        this.buildToolMap();
-    }
-
-    public buildToolMap(): void {
-        this.toolMap.clear();
-        for (const [cat, toolSet] of Object.entries(this.tools)) {
-            if (!toolSet) continue;
-            if (typeof toolSet.getTools === 'function') {
-                try {
-                    const defs = toolSet.getTools();
-                    if (Array.isArray(defs)) {
-                        for (const def of defs) {
-                            if (def && def.name) {
-                                this.toolMap.set(def.name, toolSet);
-                                this.toolMap.set(`${cat}_${def.name}`, toolSet);
-                            }
-                        }
-                    }
-                } catch (e) {
-                    console.error(`[IntentDispatcher] Failed to index tools from ${cat}:`, e);
-                }
-            }
-        }
     }
 
     public getIntentTools(): ToolDefinition[] {
-        return [
-            // 1. Scene Management
+        const defs: ToolDefinition[] = [
             {
                 name: 'scene_manage',
-                description: 'SCENE LIFECYCLE & HIERARCHY: Open, save, create, close, and inspect scenes; fetch scene hierarchy trees; and execute scene scripts or component methods.',
+                description: 'CREATOR 2.4 SCENE MANAGER: Open, save, create, close, inspect hierarchy, get stats, execute scene scripts, or perform fast headless .fire edits without opening the scene.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get_current', 'get_list', 'open', 'save', 'save_as', 'create', 'close', 'hierarchy', 'inspect', 'stats', 'execute_script', 'execute_component_method', 'eval_script', 'tree_graph', 'flow', 'inspect_headless', 'edit_headless', 'batch_edit_headless'],
-                            description: 'Scene action opcode: includes editor viewport actions, eval_script (arbitrary scene execution), and "inspect_headless" / "edit_headless" for direct fs AST modifications'
+                            enum: [
+                                'get_current', 'get_list', 'open', 'save', 'save_as', 'create', 'close',
+                                'hierarchy', 'inspect', 'stats', 'execute_script', 'eval_script',
+                                'execute_component_method', 'soft_reload', 'inspect_headless',
+                                'edit_headless', 'batch_edit_headless'
+                            ],
+                            description: 'Scene action to execute'
                         },
-                        format: { type: 'string', enum: ['both', 'ascii', 'json'], default: 'both', description: 'Result format for tree_graph/hierarchy ("ascii", "json", "both")' },
-                        scenePath: { type: 'string', description: 'Scene asset path (e.g. "db://assets/scenes/Game.scene")' },
-                        targetFile: { type: 'string', description: 'Target .scene or .prefab file path for headless operations' },
-                        sceneName: { type: 'string', description: 'New scene name (for create action)' },
-                        savePath: { type: 'string', description: 'Save location path (e.g. "db://assets/scenes/NewScene.scene")' },
-                        path: { type: 'string', description: 'Destination path (for save_as action)' },
-                        includeComponents: { type: 'boolean', default: false, description: 'Include component details in hierarchy' },
-                        filterNode: { type: 'string', description: 'Filter hierarchy inspect to specific node name or UUID' },
-                        maxDepth: { type: 'number', default: 10, description: 'Maximum depth for hierarchy tree' },
-                        name: { type: 'string', description: 'Script target extension or method name' },
-                        method: { type: 'string', description: 'Script method name to execute' },
-                        uuid: { type: 'string', description: 'Component or node UUID' },
-                        args: { type: 'array', default: [], description: 'Arguments array for script or method' },
-                        code: { type: 'string', description: 'JavaScript code snippet to execute inside the active Scene Facade via eval_script' },
-                        operations: { type: 'array', description: 'Chain operations for edit_headless action' },
-                        chain: { type: 'array', description: 'Chain operations for edit_headless action' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate headless modifications without saving to disk' }
+                        scenePath: { type: 'string', description: 'Scene path or db:// URL (.fire)' },
+                        targetFile: { type: 'string', description: 'Target .fire/.prefab path for headless ops' },
+                        code: { type: 'string', description: 'JS/TS snippet for eval_script/execute_script' },
+                        chain: { type: 'array', description: 'Array of headless edit ops for edit_headless', items: { type: 'object' } },
+                        maxDepth: { type: 'number', description: 'Max hierarchy depth' },
+                        includeComponents: { type: 'boolean', description: 'Include attached component summaries' },
+                        dryRun: { type: 'boolean' }
                     },
                     required: ['action']
                 }
             },
-
-            // 2. Node Management
             {
                 name: 'node_manage',
-                description: 'NODE OPERATIONS: Query, create, delete, duplicate, transform (position, rotation, scale, size, anchor), reparent, and update node properties.',
+                description: 'CREATOR 2.4 NODE MANAGER: Query, find, create, delete, duplicate, transform (pos/angle/scale/size/anchor/color/opacity), reparent, toggle active, or edit headlessly on .fire/.prefab.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['query', 'create', 'delete', 'duplicate', 'transform', 'reparent', 'set_active', 'clipboard', 'emit_event', 'simulate_click', 'find_nodes', 'node_tree', 'find_nodes_headless', 'create_headless', 'delete_headless', 'duplicate_headless', 'transform_headless', 'reparent_headless', 'set_active_headless', 'query_headless', 'edit_headless'],
-                            description: 'Node action opcode: standard editor actions or headless actions using targetFile'
+                            enum: [
+                                'query', 'create', 'delete', 'duplicate', 'transform', 'reparent',
+                                'set_active', 'clipboard', 'emit_event', 'simulate_click',
+                                'find_nodes', 'node_tree',
+                                'find_nodes_headless', 'create_headless', 'delete_headless',
+                                'duplicate_headless', 'transform_headless', 'reparent_headless',
+                                'set_active_headless', 'query_headless', 'edit_headless'
+                            ]
                         },
-                        targetFile: { type: 'string', description: 'Target .scene or .prefab file path for headless direct fs editing' },
-                        nodeUuid: { type: 'string', description: 'Target node UUID (also accepts uuid)' },
-                        uuid: { type: 'string', description: 'Target node UUID' },
-                        nodePath: { type: 'string', description: 'Target node path in hierarchy (e.g. "Canvas/Player")' },
-                        eventName: { type: 'string', description: 'Event name for emit_event action' },
-                        payload: { description: 'Payload data for emit_event action' },
-                        nameContains: { type: 'string', description: 'Case-insensitive substring search for find_nodes action' },
-                        componentType: { type: 'string', description: 'Component type filter for find_nodes action' },
-                        queryType: { type: 'string', enum: ['find_by_name', 'find_by_path', 'get_children', 'get_parent', 'dump_tree', 'list_all'], default: 'find_by_name' },
-                        name: { type: 'string', description: 'Node name or search pattern' },
-                        path: { type: 'string', description: 'Node path query (e.g. "Canvas/Panel/Button")' },
-                        parentUuid: { type: 'string', description: 'Parent node UUID for create or reparent' },
-                        parentPath: { type: 'string', description: 'Parent node path for create or reparent' },
-                        newParentUuid: { type: 'string', description: 'Destination parent UUID for reparent' },
-                        newParentPath: { type: 'string', description: 'Destination parent path for reparent' },
-                        position: {
-                            type: 'object',
-                            properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
-                            description: '3D/2D position coordinates'
-                        },
-                        rotation: {
-                            type: 'object',
-                            properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
-                            description: 'Euler rotation angles in degrees'
-                        },
-                        scale: {
-                            type: 'object',
-                            properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
-                            description: 'Scale factors'
-                        },
-                        size: {
-                            type: 'object',
-                            properties: { width: { type: 'number' }, height: { type: 'number' } },
-                            description: '2D content size (updates cc.UITransform automatically)'
-                        },
-                        anchor: {
-                            type: 'object',
-                            properties: { x: { type: 'number' }, y: { type: 'number' } },
-                            description: 'Anchor point (0.5, 0.5 is center)'
-                        },
-                        active: { type: 'boolean', description: 'Node active state' },
-                        is2D: { type: 'boolean', default: true, description: 'Whether node is 2D UI element' },
-                        clipboardAction: { type: 'string', enum: ['copy', 'cut', 'paste'], description: 'Clipboard operation' },
-                        operations: { type: 'array', description: 'Chain operations array for edit_headless action' },
-                        chain: { type: 'array', description: 'Chain operations array for edit_headless action' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate headless modifications without saving to disk' }
+                        targetFile: { type: 'string', description: 'If provided, runs headlessly on disk (.fire/.prefab)' },
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        parentUuid: { type: 'string' },
+                        parentPath: { type: 'string' },
+                        name: { type: 'string' },
+                        pattern: { type: 'string' },
+                        component: { type: 'string' },
+                        active: { type: 'boolean' },
+                        position: { type: 'object' },
+                        rotation: { type: 'object' },
+                        angle: { type: 'number' },
+                        scale: { type: 'object' },
+                        size: { type: 'object' },
+                        anchor: { type: 'object' },
+                        color: { type: 'object' },
+                        opacity: { type: 'number' }
                     },
                     required: ['action']
                 }
             },
-
-            // 3. Component Management
             {
                 name: 'component_manage',
-                description: 'COMPONENT SYSTEM: Add, remove, query, inspect, deep-update properties, bind click events, and inspect @ccclass reflection schemas.',
+                description: 'CREATOR 2.4 COMPONENT MANAGER: Add, remove, get, update properties, bind Button clickEvents, reflect @ccclass/@property metadata, invoke methods, control ParticleSystem/PolygonCollider, or edit headlessly.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['add', 'remove', 'get', 'set_property', 'update', 'bind_event', 'list_types', 'query_class_info', 'invoke_method', 'simulate_click', 'regenerate_polygon_2d', 'particle_control', 'add_headless', 'remove_headless', 'update_headless', 'get_headless', 'edit_headless'],
-                            description: 'Component action opcode: standard editor actions or headless actions using targetFile'
+                            enum: [
+                                'add', 'remove', 'get', 'set_property', 'update', 'bind_event',
+                                'list_types', 'query_class_info', 'invoke_method', 'simulate_click',
+                                'regenerate_polygon_2d', 'particle_control',
+                                'add_headless', 'remove_headless', 'update_headless', 'get_headless', 'edit_headless'
+                            ]
                         },
-                        targetFile: { type: 'string', description: 'Target .scene or .prefab file path for headless direct fs editing' },
-                        nodeUuid: { type: 'string', description: 'Target node UUID' },
-                        nodePath: { type: 'string', description: 'Target node path in hierarchy (e.g. "Canvas/Player")' },
-                        componentPath: { type: 'string', description: 'Full component path (e.g. "Canvas/Button/cc.Button") for invoke_method' },
-                        componentType: { type: 'string', description: 'Component class name (e.g. "cc.Sprite", "cc.Label", "cc.Button", "cc.Widget", "cc.Layout", "cc.UITransform") or custom @ccclass name' },
-                        componentIndex: { type: 'number', description: 'Index if multiple components of same type exist' },
-                        method: { type: 'string', description: 'Method name for invoke_method action' },
-                        args: { type: 'array', description: 'Method arguments for invoke_method action' },
-                        command: { type: 'string', enum: ['play', 'pause', 'stop', 'restart', 'query', 'set_speed'], description: 'Command for particle_control action' },
-                        speed: { type: 'number', description: 'Simulation speed for particle_control action' },
-                        property: { type: 'string', description: 'Property path (supports dot-notation, e.g. "spriteFrame", "contentSize.width")' },
-                        propertyType: { type: 'string', description: 'Property type: "string"|"number"|"boolean"|"color"|"vec2"|"vec3"|"size"|"spriteFrame"|"asset"' },
-                        value: { description: 'Value to assign to property' },
-                        valueMode: { type: 'string', enum: ['self_node'], description: 'Set to "self_node" to link property to the node itself' },
-                        properties: { type: 'object', description: 'Deep property map for update action' },
-                        targetNodeUuid: { type: 'string', description: 'Target node UUID for click event binding' },
-                        targetComponent: { type: 'string', description: 'Target component name for click event handler' },
-                        handler: { type: 'string', description: 'Target handler method name for click event' },
-                        customEventData: { type: 'string', description: 'Custom event data string' },
-                        className: { type: 'string', description: 'Class name to inspect for query_class_info' },
-                        category: { type: 'string', description: 'Component category filter for list_types' },
-                        autoSave: { type: 'boolean', default: true, description: 'Automatically save scene after update' },
-                        operations: { type: 'array', description: 'Chain operations array for edit_headless action' },
-                        chain: { type: 'array', description: 'Chain operations array for edit_headless action' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate headless modifications without saving to disk' }
+                        targetFile: { type: 'string' },
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        componentType: { type: 'string' },
+                        className: { type: 'string' },
+                        property: { type: 'string' },
+                        value: {},
+                        properties: { type: 'object' },
+                        methodName: { type: 'string' },
+                        args: { type: 'array' },
+                        filter: { type: 'string' }
                     },
                     required: ['action']
                 }
             },
-
-            // 4. Prefab Management
             {
                 name: 'prefab_manage',
-                description: 'PREFAB LIFECYCLE & EDITING: List, create, instantiate, enter/exit edit mode, save, unlink, apply/revert overrides, side-by-side headless diffing, offline inspection, and batch headless editing.',
+                description: 'CREATOR 2.4 PREFAB MANAGER: List, inspect, validate, enter/exit/save prefab edit mode, instantiate/apply/revert/unlink/create/delete, atomic_edit, diff, and batch headless edits.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['list', 'info', 'validate', 'create', 'delete', 'instantiate', 'unlink', 'apply', 'revert', 'enter', 'exit', 'save', 'atomic_edit', 'diff', 'inspect_headless', 'batch_edit_headless', 'edit_headless'],
-                            description: 'Prefab action opcode: "diff" = side-by-side headless compare | "inspect_headless" = offline tree inspection | "batch_edit_headless" / "edit_headless" = programmatic multi-prefab/scene edits'
+                            enum: [
+                                'list', 'info', 'validate', 'create', 'delete', 'instantiate',
+                                'unlink', 'apply', 'revert', 'enter', 'exit', 'save',
+                                'atomic_edit', 'diff', 'inspect_headless', 'batch_edit_headless', 'edit_headless'
+                            ]
                         },
-                        targetFile: { type: 'string', description: 'Target .prefab or .scene file path for headless operations' },
-                        prefabPath: { type: 'string', description: 'Prefab asset path (e.g. "db://assets/prefabs/Hero.prefab")' },
-                        sourcePrefab: { type: 'string', description: 'Source prefab path for diff action' },
-                        targetPrefab: { type: 'string', description: 'Target prefab path for diff action' },
-                        ignoreProperties: { type: 'array', items: { type: 'string' }, description: 'Properties to ignore in diff' },
-                        filterComponents: { type: 'array', items: { type: 'string' }, description: 'Components to filter in diff' },
-                        targetNode: { type: 'string', description: 'Target node path or name for inspect_headless' },
-                        includeComponents: { type: 'boolean', default: true, description: 'Include component details in inspect_headless' },
-                        resolveReferences: { type: 'boolean', default: true, description: 'Resolve __id__ pointers in inspect_headless' },
-                        files: { type: 'array', items: { type: 'string' }, description: 'Target files or glob patterns for batch_edit_headless' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate batch_edit_headless without writing to disk' },
-                        folder: { type: 'string', default: 'db://assets', description: 'Folder to scan for prefabs' },
-                        nodeUuid: { type: 'string', description: 'Target node UUID' },
-                        parentUuid: { type: 'string', description: 'Parent node UUID for instantiation' },
-                        savePath: { type: 'string', description: 'Asset path when creating new prefab' },
-                        saveChanges: { type: 'boolean', default: true, description: 'Save changes upon exiting edit mode' },
-                        position: {
-                            type: 'object',
-                            properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
-                            description: 'Instance position'
-                        },
-                        operations: {
-                            type: 'array',
-                            description: 'Batch operations array for atomic_edit or batch_edit_headless action'
-                        },
-                        chain: {
-                            type: 'array',
-                            description: 'Chain operations array for edit_headless action'
-                        }
+                        prefabPath: { type: 'string' },
+                        targetFile: { type: 'string' },
+                        sourcePrefab: { type: 'string' },
+                        targetPrefab: { type: 'string' },
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        parentUuid: { type: 'string' },
+                        parentPath: { type: 'string' },
+                        folder: { type: 'string' },
+                        files: { type: 'array', items: { type: 'string' } },
+                        operations: { type: 'array', items: { type: 'object' } },
+                        chain: { type: 'array', items: { type: 'object' } },
+                        save: { type: 'boolean' },
+                        dryRun: { type: 'boolean' }
                     },
                     required: ['action']
                 }
             },
-
-            // 5. Declarative UI Builder
             {
                 name: 'ui_builder',
-                description: 'DECLARATIVE UI BUILDER: Build complete multi-level UI hierarchies from a single JSON tree. Automatically adds cc.UITransform, cc.Widget constraints, cc.Layout formatting, buttons, and labels.',
+                description: 'CREATOR 2.4 UI BUILDER: Build complete UI hierarchies (Button, Dialog, ScrollView List, Widget, Layout) in live scene or headlessly on .fire/.prefab using native cc.Node sizing (no UITransform).',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['build_tree', 'create_dialog', 'create_button', 'create_list', 'apply_widget', 'apply_layout', 'build_tree_headless'],
-                            description: 'UI Builder action opcode: editor canvas building or build_tree_headless via targetFile'
+                            enum: ['build_tree', 'create_dialog', 'create_button', 'create_list', 'apply_widget', 'apply_layout', 'build_tree_headless']
                         },
-                        targetFile: { type: 'string', description: 'Target .prefab or .scene file path for headless direct UI tree creation' },
-                        parent: { type: 'string', description: 'Parent node UUID, path, or "Canvas"' },
-                        tree: { type: 'object', description: 'Declarative JSON tree node definition' },
-                        title: { type: 'string', description: 'Dialog header title' },
-                        width: { type: 'number', description: 'Container width' },
-                        height: { type: 'number', description: 'Container height' },
-                        bgSpriteFrame: { type: 'string', description: 'Background sprite frame path/UUID' },
-                        buttons: { type: 'array', description: 'Dialog buttons definition array' },
-                        name: { type: 'string', description: 'Node name' },
-                        text: { type: 'string', description: 'Button text' },
-                        position: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } } },
-                        size: { type: 'object', properties: { width: { type: 'number' }, height: { type: 'number' } } },
-                        nodeUuid: { type: 'string', description: 'Target node UUID' },
-                        alignFlags: { type: 'number', description: 'Widget align flags (15: Full Stretch)' },
-                        layoutType: { type: 'string', enum: ['NONE', 'HORIZONTAL', 'VERTICAL', 'GRID'] },
-                        autoSave: { type: 'boolean', default: true },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate headless UI building without saving to disk' }
+                        targetFile: { type: 'string' },
+                        parent: { type: 'string' },
+                        parentPath: { type: 'string' },
+                        parentUuid: { type: 'string' },
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        name: { type: 'string' },
+                        label: { type: 'string' },
+                        title: { type: 'string' },
+                        tree: { type: 'object' },
+                        properties: { type: 'object' },
+                        dryRun: { type: 'boolean' }
                     },
                     required: ['action']
                 }
             },
-
-            // 6. Animation System
             {
                 name: 'anim_manage',
-                description: 'ANIMATION SYSTEM: Inspect and edit .animgraph state machines, author .anim AnimationClips, manipulate property tracks (position/rotation/scale/color), add keyframes, animation events, apply motion presets, and slice FBX animation takes.',
+                description: 'CREATOR 2.4 ANIMATION CLIP EDITOR: Inspect, create, add/remove tracks, keyframes, easing curves, animation events, and presets on .anim files (curveData format).',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
                             enum: [
-                                'graph_inspect', 'graph_dump', 'graph_list_instances', 'graph_get_live_state', 'graph_set_variable', 'graph_set_layer_weight',
-                                'graph_add_component', 'graph_update_component', 'graph_remove_component', 'graph_batch_replace',
-                                'clip_inspect', 'clip_create', 'clip_add_track', 'clip_remove_track', 'clip_add_keyframe', 'clip_remove_keyframe',
-                                'clip_add_event', 'clip_remove_event', 'clip_apply_preset', 'slice_fbx'
-                            ],
-                            description: 'Animation action opcode: supports full headless animgraph graph_* actions as well as clip_* timelines'
+                                'clip_inspect', 'clip_create', 'clip_add_track', 'clip_remove_track',
+                                'clip_add_keyframe', 'clip_remove_keyframe',
+                                'clip_add_event', 'clip_remove_event', 'clip_apply_preset'
+                            ]
                         },
-                        // Animgraph properties
-                        animgraphPath: { type: 'string', description: 'Path to .animgraph asset' },
-                        stateName: { type: 'string', description: 'Target state name in animgraph' },
-                        componentType: { type: 'string', description: 'Component type to attach or update' },
-                        properties: { type: 'object', description: 'Properties object' },
-                        componentIndex: { type: 'number', description: 'Index of component' },
-                        fromType: { type: 'string', description: 'Source component class name for batch migration' },
-                        toType: { type: 'string', description: 'Target component class name for batch migration' },
-                        instanceId: { type: 'string', description: 'AnimationController component UUID for live graph telemetry or mutations' },
-                        variableName: { type: 'string', description: 'Variable name to mutate or query' },
-                        layerIndex: { type: 'number', description: 'Target animation layer index for graph_set_layer_weight' },
-                        weight: { type: 'number', description: 'Weight value (0.0 - 1.0) for graph_set_layer_weight' },
-                        // Clip & Timeline properties
-                        animPath: { type: 'string', description: 'Path to .anim AnimationClip asset' },
-                        name: { type: 'string', description: 'Animation clip or preset name' },
-                        duration: { type: 'number', description: 'Duration in seconds' },
-                        sample: { type: 'number', default: 60, description: 'Sample rate' },
-                        speed: { type: 'number', default: 1, description: 'Playback speed' },
-                        wrapMode: { type: 'number', description: 'Wrap mode (0: Normal, 1: Loop, 2: PingPong)' },
-                        property: { type: 'string', enum: ['position', 'scale', 'eulerAngles', 'color', 'opacity'], description: 'Property track to edit' },
-                        nodePath: { type: 'string', description: 'Target hierarchy child node path' },
-                        time: { type: 'number', description: 'Keyframe timestamp in seconds' },
-                        value: { description: 'Keyframe value (scalar or array)' },
-                        interpolationMode: { type: 'string', enum: ['LINEAR', 'CONSTANT', 'CUBIC'] },
-                        frame: { type: 'number', description: 'Event timestamp in seconds' },
-                        func: { type: 'string', description: 'Event trigger function' },
-                        params: { type: 'array', description: 'Event parameters' },
-                        presetName: { type: 'string', enum: ['fade_in', 'fade_out', 'bounce_pop', 'shake', 'button_press', 'pulse', 'spin'] },
-                        // FBX Slicing properties
-                        fbxMetaPath: { type: 'string', description: 'Path to .fbx or .fbx.meta asset' },
-                        animations: { type: 'array', description: 'Array of FBX take slices: [{ name, from, to, wrapMode, speed }]' }
+                        animPath: { type: 'string' },
+                        targetPath: { type: 'string' },
+                        component: { type: 'string' },
+                        property: { type: 'string' },
+                        time: { type: 'number' },
+                        value: {},
+                        curve: {},
+                        duration: { type: 'number' },
+                        sample: { type: 'number' },
+                        wrapMode: { type: 'number' },
+                        preset: { type: 'string' },
+                        func: { type: 'string' },
+                        params: { type: 'array' },
+                        tracks: { type: 'array', items: { type: 'object' } }
                     },
                     required: ['action']
                 }
             },
-
-            // 7. Asset Management
             {
                 name: 'asset_manage',
-                description: 'ASSET MANAGEMENT: Query, search, resolve smart sub-assets (@spriteFrame, @texture), create, delete, import assets, analyze dependencies, and convert UUID to URL.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['query', 'resolve', 'create', 'delete', 'import', 'dependencies', 'uuid_to_url', 'url_to_uuid', 'save_meta', 'trace_references', 'repair_broken_references', 'reimport', 'refresh', 'query_effects', 'query_effect', 'query_material', 'save_material', 'query_serialized_data', 'save_serialized_data'],
-                            description: 'Asset action opcode: includes materials, effects, and serialized data'
-                        },
-                        target: { type: 'string', description: 'Target UUID or asset path for trace_references or material inspection' },
-                        effectNameOrUuid: { type: 'string', description: 'Effect asset name or UUID for query_effect action' },
-                        patch: { type: 'object', description: 'Patch payload for save_material or save_serialized_data' },
-                        targetPath: { type: 'string', description: 'Folder or file path for repair_broken_references (default: "db://assets")' },
-                        replacementMap: { type: 'object', description: 'Dictionary mapping broken UUID or CID to new replacement UUID or CID for repair_broken_references' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate replacements without writing to disk' },
-                        deep: { type: 'boolean', default: true, description: 'Deep reference scan' },
-                        detectBroken: { type: 'boolean', default: true, description: 'Detect broken/missing external UUID references' },
-                        assetPath: { type: 'string', description: 'Smart asset path to resolve (e.g. "db://assets/textures/hero.png@spriteFrame")' },
-                        ccType: { type: 'string', description: 'Filter assets by Cocos class (e.g. "cc.ImageAsset", "cc.Prefab", "cc.Material")' },
-                        pattern: { type: 'string', description: 'Search pattern (e.g. "db://assets/**/*.png")' },
-                        folder: { type: 'string', default: 'db://assets', description: 'Folder to query' },
-                        urls: { type: 'array', items: { type: 'string' }, description: 'URLs to delete' },
-                        assets: { type: 'array', description: 'Assets to import [{ sourcePath, targetUrl }]' },
-                        overwrite: { type: 'boolean', default: false, description: 'Overwrite existing files' },
-                        uuid: { type: 'string', description: 'Asset UUID' },
-                        url: { type: 'string', description: 'Asset URL' },
-                        urlOrUUID: { type: 'string', description: 'Asset URL or UUID' },
-                        content: { type: 'string', description: 'File content or meta content' }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 8. Knowledge Base
-            {
-                name: 'knowledge_query',
-                description: 'COCOS CREATOR 3.8 KNOWLEDGE BASE: Offline in-memory architecture reference, reflection tables, and MCP tool specification guides for AI agents. Eliminates API hallucinations and keeps AGENTS.md synchronized.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['query_component', 'query_rules', 'query_layout_patterns', 'query_coordinates', 'list_topics', 'get_mcp_guide', 'check_agents_doc', 'sync_agents_doc'],
-                            description: 'Knowledge action opcode: "query_component" = component properties | "query_rules" = architecture rules | "query_layout_patterns" = UI patterns | "query_coordinates" = coordinates | "list_topics" = list topics | "get_mcp_guide" = get complete MCP tool specification markdown | "check_agents_doc" = check if AGENTS.md exists & has MCP explanation | "sync_agents_doc" = auto-write or append MCP guide into AGENTS.md'
-                        },
-                        className: { type: 'string', description: 'Component class name (e.g. "cc.Sprite", "cc.Label", "cc.Button", "cc.UITransform", "cc.Widget", "cc.Layout", "cc.ScrollView", "sp.Skeleton", "cc.Camera")' },
-                        topic: { type: 'string', enum: ['coordinates', 'resolution', 'anchors', 'lifecycle', 'subassets'], description: 'Architectural topic' },
-                        pattern: { type: 'string', enum: ['dialog', 'hud', 'list', 'grid'], description: 'UI pattern' },
-                        autoWrite: { type: 'boolean', default: true, description: 'For sync_agents_doc: directly write or append to AGENTS.md' }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 9. Validation & Diagnostics
-            {
-                name: 'validation_manage',
-                description: 'SCENE & ASSET VALIDATION: Audit scene node hierarchies for missing UITransforms, duplicate names, zero-size containers, out-of-bounds nodes, broken asset GUID references, and capture/diff scene regression snapshots.',
+                description: 'CREATOR 2.4 ASSET DB MANAGER: Query, resolve (including SpriteFrame subMetas), create, import, delete, refresh, edit .meta/serialized assets, trace references, and repair broken UUIDs.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
                             enum: [
-                                'check_scene', 'check_assets', 'check_viewport', 'check_physics', 'validate_json',
-                                'capture_snapshot', 'diff_snapshot', 'list_snapshots', 'restore_snapshot'
-                            ],
-                            description: 'Validation action opcode: "check_physics" = audit colliders, contact listeners, and body types | "check_scene" = audit hierarchy | "check_assets" = scan broken GUIDs | "check_viewport" = find out-of-bounds nodes | "capture_snapshot" = capture scene state snapshot | "diff_snapshot" = visual regression diff against snapshot | "list_snapshots" = list captured snapshots | "restore_snapshot" = restore scene to snapshot | "validate_json" = validate & auto-fix JSON'
+                                'query', 'resolve', 'create', 'delete', 'import', 'dependencies',
+                                'uuid_to_url', 'url_to_uuid', 'save_meta', 'trace_references',
+                                'repair_broken_references', 'reimport', 'refresh',
+                                'query_effects', 'query_material', 'save_material',
+                                'query_serialized_data', 'save_serialized_data'
+                            ]
                         },
-                        threshold: { type: 'number', default: 3000, description: 'Out-of-bounds pixel threshold for viewport check' },
-                        tag: { type: 'string', description: 'Label or tag for capture_snapshot' },
-                        snapshotId: { type: 'string', description: 'Target snapshot ID for diff_snapshot or restore_snapshot' },
-                        jsonString: { type: 'string', description: 'JSON string to validate/repair' },
-                        target: { type: 'string', description: 'Target file or folder to audit for check_physics (default: "db://assets")' }
+                        folder: { type: 'string' },
+                        assetPath: { type: 'string' },
+                        url: { type: 'string' },
+                        uuid: { type: 'string' },
+                        target: { type: 'string' },
+                        assetType: { type: 'string' },
+                        subType: { type: 'string', enum: ['sprite-frame', 'texture'] },
+                        content: {},
+                        data: {},
+                        meta: {},
+                        replacementMap: { type: 'object' },
+                        dryRun: { type: 'boolean' }
                     },
                     required: ['action']
                 }
             },
-
-            // 10. Atomic Batch Transactions
             {
-                name: 'batch_execute',
-                description: 'IN-PROCESS ATOMIC BATCH TRANSACTION: Execute multiple tool operations in a single sequential in-process IPC transaction. Drastically reduces token usage and round-trips.',
+                name: 'knowledge_query',
+                description: 'CREATOR 2.4 KNOWLEDGE & DOCS: Query 2.4.x component rules, coordinate systems, layout patterns, or inspect/sync AGENTS.md.',
                 inputSchema: {
                     type: 'object',
                     properties: {
-                        operations: {
-                            type: 'array',
-                            description: 'Array of operations [{ tool: "node_manage", args: { ... } }]',
-                            items: {
-                                type: 'object',
-                                properties: {
-                                    tool: { type: 'string', description: 'Tool name' },
-                                    args: { type: 'object', description: 'Tool arguments' }
-                                },
-                                required: ['tool', 'args']
-                            }
+                        action: {
+                            type: 'string',
+                            enum: ['query_component', 'query_rules', 'query_layout_patterns', 'query_coordinates', 'list_topics', 'get_mcp_guide', 'check_agents_doc', 'sync_agents_doc']
                         },
-                        stopOnError: { type: 'boolean', default: true, description: 'Halt sequence on error' },
-                        autoSave: { type: 'boolean', default: true, description: 'Automatically save scene after batch completes' },
-                        targetFile: { type: 'string', description: 'Target .scene or .prefab file to execute operations headlessly via direct fs' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate headless batch operations without writing to disk' }
+                        className: { type: 'string' }
+                    },
+                    required: ['action']
+                }
+            },
+            {
+                name: 'validation_manage',
+                description: 'CREATOR 2.4 VALIDATION & SNAPSHOTS: Audit scenes, broken asset UUIDs, viewport resolution, 2.4 physics (cc.RigidBody), JSON syntax, and hierarchy snapshot diffs.',
+                inputSchema: {
+                    type: 'object',
+                    properties: {
+                        action: {
+                            type: 'string',
+                            enum: ['check_scene', 'check_assets', 'check_viewport', 'check_physics', 'validate_json', 'capture_snapshot', 'diff_snapshot', 'list_snapshots', 'restore_snapshot']
+                        },
+                        folder: { type: 'string' },
+                        target: { type: 'string' },
+                        tag: { type: 'string' },
+                        jsonString: { type: 'string' }
+                    },
+                    required: ['action']
+                }
+            },
+            {
+                name: 'batch_execute',
+                description: 'ATOMIC BATCH EXECUTION: Run multiple live tool operations sequentially with optional auto-save, OR pass targetFile to run an atomic headless edit chain.',
+                inputSchema: {
+                    type: 'object',
+                    properties: {
+                        operations: { type: 'array', items: { type: 'object' } },
+                        targetFile: { type: 'string' },
+                        stopOnError: { type: 'boolean', default: true },
+                        autoSave: { type: 'boolean', default: true },
+                        dryRun: { type: 'boolean' }
                     },
                     required: ['operations']
                 }
             },
-
-            // 11. Project Control & Compiler
             {
                 name: 'project_manage',
-                description: 'PROJECT CONTROL & BUILD: Inspect project info, build settings, in-editor preview toolbar (state, start, stop, pause, resume), TypeScript diagnostics checking, and build pipeline.',
+                description: 'CREATOR 2.4 PROJECT & BUILD: Inspect project info/settings, run build/preview/quick-compile, run tsc diagnostics, or reload packages.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get_info', 'get_settings', 'update_settings', 'run', 'build', 'open_build_panel', 'compile_watch', 'preview_state', 'preview_start', 'preview_stop', 'preview_pause', 'preview_resume', 'check_typescript', 'compile_extension', 'reload_extension'],
-                            description: 'Project action opcode: includes in-editor preview toolbar controls, TypeScript checks, extension compiling & hot-reloading'
+                            enum: ['get_info', 'get_settings', 'update_settings', 'run', 'build', 'open_build_panel', 'compile_watch', 'preview_state', 'preview_start', 'preview_reload', 'check_typescript', 'reload_extension']
                         },
-                        mode: { type: 'string', enum: ['gameView', 'browser', 'simulator'], default: 'gameView', description: 'Preview mode for preview_start action' },
-                        maxErrors: { type: 'number', default: 50, description: 'Maximum TypeScript errors to report' },
-                        snippetLines: { type: 'number', default: 2, description: 'Source code context lines for TypeScript errors' },
-                        category: { type: 'string', description: 'Settings category' },
-                        platform: { type: 'string', description: 'Target platform (web-desktop, web-mobile, etc.)' },
-                        debug: { type: 'boolean', default: true, description: 'Debug build flag' },
-                        waitForCompile: { type: 'boolean', default: true, description: 'Await compilation completion' },
-                        timeoutMs: { type: 'number', default: 15000, description: 'Compilation wait timeout' },
-                        extensionName: { type: 'string', description: 'Target extension folder name or path (e.g. "pts-animgraph")' }
+                        platform: { type: 'string' },
+                        debug: { type: 'boolean' },
+                        options: { type: 'object' },
+                        settings: { type: 'object' },
+                        extensionName: { type: 'string' }
                     },
                     required: ['action']
                 }
             },
-
-            // 12. Scene View & Viewport Control
             {
                 name: 'scene_view_control',
-                description: 'SCENE VIEWPORT & EDITOR UI: Capture in-editor screenshots (scene, game, hierarchy, inspector, assets, console, editor), camera focus, 2D/3D view toggle, grid toggle, gizmo mode, editor selection, and reference image overlays.',
+                description: 'CREATOR 2.4 SCENE VIEW & SELECTION: Focus camera, switch 2D/3D view, toggle grid, set gizmo mode, query/set Editor.Selection, and capture editor/camera screenshots.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['camera_focus', 'camera_view', 'grid_toggle', 'gizmo_mode', 'reference_image', 'screenshot', 'selection_query', 'selection_set'],
-                            description: 'Viewport control action opcode'
+                            enum: ['camera_focus', 'camera_view', 'grid_toggle', 'gizmo_mode', 'screenshot', 'selection_query', 'selection_set']
                         },
-                        target: {
-                            type: 'string',
-                            enum: ['scene', 'game', 'editor', 'hierarchy', 'inspector', 'assets', 'console', 'preview', 'simulator'],
-                            default: 'scene',
-                            description: 'Target panel or window for screenshot action'
-                        },
-                        maxWidth: { type: 'number', default: 1280, description: 'Maximum width for screenshot action' },
-                        nodePaths: { type: 'array', items: { type: 'string' }, description: 'Node paths to select for selection_set action' },
-                        assetUrls: { type: 'array', items: { type: 'string' }, description: 'Asset db:// URLs or UUIDs to select for selection_set action' },
-                        focus: { type: 'boolean', default: true, description: 'Focus camera on selected nodes' },
-                        clear: { type: 'boolean', default: false, description: 'Clear current editor selection' },
-                        nodeUuid: { type: 'string', description: 'Node UUID to focus camera on' },
-                        viewMode: { type: 'string', enum: ['2D', '3D', 'top', 'front', 'left'] },
-                        visible: { type: 'boolean', description: 'Grid visibility' },
-                        mode: { type: 'string', enum: ['position', 'rotation', 'scale', 'rect'], description: 'Gizmo transform mode' },
-                        imagePath: { type: 'string', description: 'Reference image file path' },
-                        opacity: { type: 'number', default: 0.5, description: 'Reference image opacity' }
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        uuids: { type: 'array', items: { type: 'string' } },
+                        type: { type: 'string', enum: ['node', 'asset'] },
+                        viewMode: { type: 'string', enum: ['2d', '3d'] },
+                        is2D: { type: 'boolean' },
+                        scale: { type: 'number' },
+                        visible: { type: 'boolean' },
+                        tool: { type: 'string', enum: ['position', 'rotation', 'scale', 'rect'] },
+                        pivot: { type: 'string', enum: ['pivot', 'center'] },
+                        coordinate: { type: 'string', enum: ['local', 'global'] }
                     },
                     required: ['action']
                 }
             },
-
-            // 13. Spine Character Rigging
             {
                 name: 'spine_manage',
-                description: 'SPINE RIGGING: One-call setup for sp.Skeleton or FastSpine with asset binding, default animation, skin, loop mode, and UITransform sizing.',
+                description: 'CREATOR 2.4 SPINE MANAGER: Attach/configure sp.Skeleton rigs, query animations, and set skin/defaultAnimation.',
                 inputSchema: {
                     type: 'object',
                     properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['setup_rig', 'query_animations', 'set_animation', 'set_skin'],
-                            default: 'setup_rig',
-                            description: 'Spine action opcode'
-                        },
-                        nodeUuid: { type: 'string', description: 'Target node UUID' },
-                        spineAssetPath: { type: 'string', description: 'Spine skeleton asset path (e.g. "db://assets/spine/hero.json")' },
-                        defaultAnimation: { type: 'string', description: 'Initial animation name (e.g. "idle", "walk")' },
-                        defaultSkin: { type: 'string', default: 'default', description: 'Initial skin name' },
-                        loop: { type: 'boolean', default: true, description: 'Loop animation' },
-                        premultipliedAlpha: { type: 'boolean', default: true },
-                        useFastSpine: { type: 'boolean', default: false, description: 'Use high-performance FastSpine component' }
+                        action: { type: 'string', enum: ['setup_rig', 'query_animations', 'set_animation', 'set_skin'] },
+                        nodeUuid: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        spineAssetPath: { type: 'string' },
+                        spineUuid: { type: 'string' },
+                        defaultSkin: { type: 'string' },
+                        skin: { type: 'string' },
+                        defaultAnimation: { type: 'string' },
+                        animation: { type: 'string' },
+                        loop: { type: 'boolean' }
                     },
-                    required: ['nodeUuid']
+                    required: ['action']
                 }
             },
-
-            // 14. Debug & Diagnostics
             {
                 name: 'debug_manage',
-                description: 'DEBUG & SYSTEM: Inspect editor console logs, search project log files, get system performance statistics, live profiler metrics, draw calls, draw time, and detect engine stalls.',
+                description: 'CREATOR 2.4 DEBUG & LOGS: Query full in-memory console buffer (editor:console-query), clear console, read Editor.logfile, inspect compile errors, and check system/profiler stats.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get_logs', 'clear_logs', 'read_log_file', 'system_info', 'compile_status', 'profiler_snapshot'],
-                            description: 'Debug action opcode: "profiler_snapshot" = live FPS, frame/draw/physics latency, draw calls, triangles & hang detection'
+                            enum: ['get_logs', 'search_logs', 'clear_logs', 'read_log_file', 'system_info', 'compile_status', 'profiler_snapshot']
                         },
-                        samples: { type: 'number', default: 1, description: 'Number of metric samples to average for profiler_snapshot' },
-                        detectStall: { type: 'boolean', default: true, description: 'Detect game stalls or long frames (> 100ms)' },
-                        limit: { type: 'number', default: 50, description: 'Log count limit' },
-                        filter: { type: 'string', description: 'Filter pattern or level (error, warn, info)' },
-                        logType: { type: 'string', enum: ['project', 'editor'], default: 'project' },
-                        lines: { type: 'number', default: 100 }
+                        level: { type: 'string' },
+                        query: { type: 'string' },
+                        limit: { type: 'number' },
+                        lines: { type: 'number' }
                     },
                     required: ['action']
                 }
             },
-
-            // 15. Preferences Management
             {
                 name: 'preferences_manage',
-                description: 'EDITOR PREFERENCES: Read, set, and backup Cocos Creator user preferences.',
+                description: 'CREATOR 2.4 PREFERENCES & PROFILES: Read/write/reset/export global://, project://, and local:// profiles via Editor.Profile.',
                 inputSchema: {
                     type: 'object',
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get', 'set', 'backup'],
-                            description: 'Preferences action opcode'
+                            enum: ['open_panel', 'get', 'get_config', 'set', 'set_config', 'reset_config', 'get_all', 'backup', 'export']
                         },
-                        key: { type: 'string', description: 'Preference key' },
-                        value: { description: 'Preference value' },
-                        category: { type: 'string', description: 'Preference category' }
+                        category: { type: 'string', enum: ['global', 'project', 'local'] },
+                        path: { type: 'string' },
+                        value: {}
                     },
                     required: ['action']
                 }
             },
-
-            // 16. Broadcast & Event Bus
             {
                 name: 'broadcast_manage',
-                description: 'BROADCAST EVENT BUS: Subscribe to editor/scene events, emit broadcast events, and view event transmission history.',
+                description: 'CREATOR 2.4 IPC BROADCAST MONITOR: Subscribe to, emit, inspect history of, or clear Editor IPC broadcast events.',
                 inputSchema: {
                     type: 'object',
                     properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['subscribe', 'emit', 'history', 'clear'],
-                            description: 'Broadcast action opcode'
-                        },
-                        channel: { type: 'string', description: 'Event channel name' },
-                        data: { description: 'Payload data to broadcast' },
-                        limit: { type: 'number', default: 50 }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 17. Project Architecture & Tree Graph (Nexus)
-            {
-                name: 'nexus_manage',
-                description: 'PROJECT ARCHITECTURE & TREE GRAPHS: Query scene node flow trees with workflows/components, function execution call pipelines, and pEngine.Json/pTSAsset event dependency networks in ASCII or JSON format. Ideal for LLM reasoning.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['get_tree_graph', 'list_scenes', 'list_workflows', 'scan_network', 'query_event', 'generate_html', 'batch_query'],
-                            description: 'Nexus action opcode: "batch_query" = parallel property extraction across multiple prefabs'
-                        },
-                        folder: { type: 'string', description: 'Folder path for batch_query (e.g. "db://assets/game/level/fabs")' },
-                        pattern: { type: 'string', default: 'level_*.prefab', description: 'Filename wildcard filter for batch_query' },
-                        queries: {
-                            type: 'array',
-                            description: 'Array of { targetPath, extract } queries to run on each prefab',
-                            items: {
-                                type: 'object',
-                                properties: {
-                                    targetPath: { type: 'string', description: 'Subpath in prefab node tree' },
-                                    extract: { type: 'array', items: { type: 'string' }, description: 'Properties to extract' }
-                                }
-                            }
-                        },
-                        type: {
-                            type: 'string',
-                            enum: ['scene_flow', 'workflow', 'event_nexus', 'list_scenes', 'list_workflows'],
-                            description: 'Graph type to query: "scene_flow" (Node hierarchy + workflows), "workflow" (Function call pipeline), "event_nexus" (Event & asset network), "list_scenes" (All indexed scenes/prefabs), "list_workflows" (All execution pipelines)'
-                        },
-                        target: {
-                            type: 'string',
-                            description: 'Target identifier: scene/prefab filename (e.g. "fast_test.scene" or "assets/test_bund/fast_test.scene"), workflow method, or event name'
-                        },
-                        nodePath: {
-                            type: 'string',
-                            description: 'Optional subpath filter in scene tree (e.g. "Canvas/GameLayer")'
-                        },
-                        format: {
-                            type: 'string',
-                            enum: ['both', 'ascii', 'json'],
-                            default: 'both',
-                            description: 'Result format. "ascii" is optimal for token-efficient LLM context; "json" for structured data; "both" includes both'
-                        },
-                        maxDepth: {
-                            type: 'number',
-                            default: 10,
-                            description: 'Max tree traversal depth'
-                        },
-                        domainFilter: {
-                            type: 'string',
-                            description: 'Domain filter for scan_network (e.g. "ALL", "UI Navigation", etc.)'
-                        },
-                        eventNameOrUuid: {
-                            type: 'string',
-                            description: 'Event name or UUID for query_event'
-                        },
-                        outputPath: {
-                            type: 'string',
-                            description: 'Output HTML path for generate_html'
-                        }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 18. Chromium Browser Game Testing Driver
-            {
-                name: 'browser_manage',
-                description: 'CHROMIUM GAME TESTING DRIVER (Playwright): Automate end-to-end browser gameplay testing on Cocos Creator web preview. Supports canvas taps, drag gestures, runtime JS evaluation, visual screenshot capture, and console monitoring.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['status', 'launch', 'navigate', 'tap', 'swipe', 'tap_node', 'swipe_nodes', 'load_scene', 'eval', 'screenshot', 'get_logs', 'close'],
-                            description: 'Browser testing action opcode: "status" = check Chromium/session state | "launch" = start Chromium preview browser | "navigate" = load preview URL | "tap" = click canvas | "swipe" = touch drag gesture | "tap_node" = click target node via camera/screen mapping | "swipe_nodes" = drag between two nodes | "load_scene" = switch scene directly | "eval" = execute JS in browser | "screenshot" = capture viewport | "get_logs" = fetch console telemetry | "close" = stop session'
-                        },
-                        headless: {
-                            type: 'boolean',
-                            default: false,
-                            description: 'Whether to run Chromium in headless mode (default: false for visual inspection)'
-                        },
-                        url: {
-                            type: 'string',
-                            default: 'http://127.0.0.1:7456',
-                            description: 'Target game preview URL (default: http://127.0.0.1:7456)'
-                        },
-                        viewportWidth: {
-                            type: 'number',
-                            default: 1280,
-                            description: 'Browser viewport width in pixels (default: 1280)'
-                        },
-                        viewportHeight: {
-                            type: 'number',
-                            default: 720,
-                            description: 'Browser viewport height in pixels (default: 720)'
-                        },
-                        mobile: {
-                            type: 'boolean',
-                            default: false,
-                            description: 'Emulate mobile device touch screen and viewport (default: false)'
-                        },
-                        waitForEngine: {
-                            type: 'boolean',
-                            default: true,
-                            description: 'Wait for Cocos Creator engine (window.cc) to initialize before returning (default: true)'
-                        },
-                        x: {
-                            type: 'number',
-                            description: 'Target X coordinate for tap (pixel coordinate e.g. 640 or normalized 0.0 - 1.0)'
-                        },
-                        y: {
-                            type: 'number',
-                            description: 'Target Y coordinate for tap (pixel coordinate e.g. 360 or normalized 0.0 - 1.0)'
-                        },
-                        startX: {
-                            type: 'number',
-                            description: 'Swipe start X coordinate (pixel or normalized 0.0 - 1.0)'
-                        },
-                        startY: {
-                            type: 'number',
-                            description: 'Swipe start Y coordinate (pixel or normalized 0.0 - 1.0)'
-                        },
-                        endX: {
-                            type: 'number',
-                            description: 'Swipe end X coordinate (pixel or normalized 0.0 - 1.0)'
-                        },
-                        endY: {
-                            type: 'number',
-                            description: 'Swipe end Y coordinate (pixel or normalized 0.0 - 1.0)'
-                        },
-                        duration: {
-                            type: 'number',
-                            default: 200,
-                            description: 'Swipe duration in milliseconds (default: 200)'
-                        },
-                        steps: {
-                            type: 'number',
-                            default: 8,
-                            description: 'Intermediate mouse move steps for swipe (default: 8)'
-                        },
-                        nodePath: {
-                            type: 'string',
-                            description: 'Target node path in active scene (e.g. "Canvas/StartBtn" or "StartBtn") for tap_node'
-                        },
-                        startNode: {
-                            type: 'string',
-                            description: 'Starting node path for swipe_nodes action'
-                        },
-                        endNode: {
-                            type: 'string',
-                            description: 'Ending node path for swipe_nodes action'
-                        },
-                        scene: {
-                            type: 'string',
-                            description: 'Target scene name or asset path (e.g. "game" or "db://assets/scenes/game.scene") for load_scene'
-                        },
-                        code: {
-                            type: 'string',
-                            description: 'JavaScript code expression to evaluate inside game runtime context (e.g. "cc.director.getScene()?.name")'
-                        },
-                        savePath: {
-                            type: 'string',
-                            description: 'Absolute file path to save captured PNG screenshot. Defaults to project temp folder.'
-                        },
-                        returnBase64: {
-                            type: 'boolean',
-                            default: false,
-                            description: 'Whether to include base64 encoded image string in response (default: false)'
-                        },
-                        clearLogs: {
-                            type: 'boolean',
-                            default: false,
-                            description: 'Clear stored console telemetry buffer after reading (default: false)'
-                        }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 19. Headless pTS-ECS Schema Manager (conditional on pts-ecs extension)
-            {
-                name: 'ecs_manage',
-                description: 'HEADLESS pTS-ECS MANAGER: Directly inspect, create, update, or remove ECS Components and Worlds, configure typed world events (primitive vs manual), list available engine Component/Asset subclasses, and regenerate _$secret/ecs.components.(js|d.ts) & ecs.worlds.(js|d.ts) without opening the UI panel.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: [
-                                'get_schema',
-                                'list_engine_types',
-                                'create_component',
-                                'update_component',
-                                'remove_component',
-                                'create_world',
-                                'update_world',
-                                'remove_world',
-                                'regenerate'
-                            ],
-                            description: 'ECS headless action opcode'
-                        },
-                        name: { type: 'string', description: 'Component or World name' },
-                        newName: { type: 'string', description: 'New name when renaming via update_component / update_world' },
-                        props: {
-                            type: 'array',
-                            description: 'Component properties array for create_component / update_component',
-                            items: {
-                                type: 'object',
-                                properties: {
-                                    name: { type: 'string', description: 'Property identifier' },
-                                    kind: { type: 'string', enum: ['primitive', 'cocos', 'component'], description: 'Optional; auto-inferred from type if omitted' },
-                                    type: { type: 'string', description: 'Primitive, Cocos Component/Asset class, or existing ECS Component name' },
-                                    complex: { type: 'string', enum: ['single', 'array', 'set', 'map'], default: 'single' },
-                                    defaultValue: { type: 'string', description: 'Optional default value or TypedArray length' },
-                                    tsType: { type: 'string', description: 'Optional explicit TS type for custom Cocos/Asset classes' }
-                                },
-                                required: ['name', 'type']
-                            }
-                        },
-                        components: {
-                            type: 'array',
-                            items: { type: 'string' },
-                            description: 'Registered component names for create_world / update_world'
-                        },
-                        max_entities: { description: 'Max entities: positive integer (e.g. 5000) or "Infinity"' },
-                        auto_boost: { type: 'boolean', default: true, description: 'Instantiate world immediately on boot (true) or lazily on ecs.get_world (false)' },
-                        event_mode: { type: 'string', enum: ['primitive', 'manual'], default: 'primitive', description: '"primitive" = string | symbol; "manual" = literal union from events[]' },
-                        events: { type: 'array', items: { type: 'string' }, description: 'Typed event channel names when event_mode is "manual"' },
-                        overwrite: { type: 'boolean', default: false, description: 'Overwrite existing component/world on create' },
-                        force: { type: 'boolean', default: false, description: 'Force remove component even if referenced (strips refs)' }
-                    },
-                    required: ['action']
-                }
-            },
-
-            // 20. Headless pTS Asset Manager (conditional on pts-asset extension)
-            {
-                name: 'pts_asset_manage',
-                description: 'HEADLESS pTS ASSET MANAGER (requires pts-asset extension): List pTSAsset classes, list/inspect/create/register/update/verify/delete .pts assets directly on disk, sync .meta & _lazy.prefab, and trigger pts-asset extension API to refresh the pTS Inspector if currently watching.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: [
-                                'list_classes',
-                                'list',
-                                'inspect',
-                                'create',
-                                'register',
-                                'update',
-                                'verify',
-                                'delete',
-                                'refresh_inspector'
-                            ],
-                            description: 'pTS asset headless action opcode'
-                        },
-                        targetFile: { type: 'string', description: 'Target .pts file path ("db://assets/...", project-relative, absolute path, or UUID)' },
-                        url: { type: 'string', description: 'Alias for targetFile (e.g. "db://assets/configs/Test.pts")' },
-                        uuid: { type: 'string', description: 'Asset UUID of an existing .pts asset' },
-                        folder: { type: 'string', description: 'Folder path for list filter or create parent directory' },
-                        name: { type: 'string', description: 'File name for create when using folder (e.g. "EnemyConfig" or "EnemyConfig.pts")' },
-                        className: { type: 'string', description: 'Target pTSAsset @ccclass name (e.g. "Test_Config") for create/register/update/list filter' },
-                        type: { type: 'string', description: 'Alias for className' },
-                        values: { type: 'object', description: 'Property values map for __value__ (for create / update)' },
-                        set: { type: 'object', description: 'Dot-path property updates for update (e.g. { "hp": 100, "maps.0.selecter": "XVel" })' },
-                        remove: { type: 'array', items: { type: 'string' }, description: 'Dot-paths of properties to delete from __value__ (for update)' },
-                        merge: { type: 'boolean', default: true, description: 'For update: deep-merge values into existing __value__ (true) or replace completely (false)' },
-                        useClassDefaults: { type: 'boolean', default: true, description: 'For create: fetch live class defaults from pts-core:dump when available' },
-                        verify: { type: 'boolean', default: true, description: 'For create/update/register: run live schema verify to prune removed props & strip getters when scene dump is available' },
-                        includeSchema: { type: 'boolean', default: false, description: 'For inspect: include live class dump metadata from pts-core:dump if available' },
-                        isLazy: { type: 'boolean', description: 'Optional meta.userData.isLazy flag for create / register / update' },
-                        isForceLazy: { type: 'boolean', description: 'Optional meta.userData.isForceLazy flag for create / register / update' },
-                        overwrite: { type: 'boolean', default: false, description: 'For create: overwrite if target .pts file already exists' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate create / update / verify without writing files to disk' }
+                        action: { type: 'string', enum: ['subscribe', 'emit', 'history', 'listeners', 'clear'] },
+                        channel: { type: 'string' },
+                        data: {},
+                        limit: { type: 'number' }
                     },
                     required: ['action']
                 }
             }
-        ].filter(t => isPtsAssetAvailable() || t.name !== 'pts_asset_manage');
-    }
+        ];
 
-    public isIntentTool(toolName: string): boolean {
-        const intentNames = new Set([
-            'scene_manage', 'node_manage', 'component_manage', 'prefab_manage',
-            'ui_builder', 'anim_manage', 'asset_manage', 'knowledge_query',
-            'validation_manage', 'batch_execute', 'project_manage', 'scene_view_control',
-            'spine_manage', 'debug_manage', 'preferences_manage', 'broadcast_manage',
-            'nexus_manage', 'nexus_get_tree_graph', 'browser_manage', 'ecs_manage',
-            'pts_asset_manage'
-        ]);
-        return intentNames.has(toolName);
+        if (isChromiumAvailable()) {
+            defs.push({
+                name: 'browser_manage',
+                description: 'CREATOR 2.4 BROWSER TESTER: Automated Playwright Chromium gameplay testing against preview server (:7456) via system-Node sidecar.',
+                inputSchema: {
+                    type: 'object',
+                    properties: {
+                        action: {
+                            type: 'string',
+                            enum: ['status', 'launch', 'navigate', 'tap', 'swipe', 'tap_node', 'load_scene', 'eval', 'screenshot', 'get_logs', 'close']
+                        },
+                        url: { type: 'string' },
+                        nodePath: { type: 'string' },
+                        scene: { type: 'string' },
+                        code: { type: 'string' },
+                        x: { type: 'number' },
+                        y: { type: 'number' },
+                        startX: { type: 'number' },
+                        startY: { type: 'number' },
+                        endX: { type: 'number' },
+                        endY: { type: 'number' },
+                        headless: { type: 'boolean' },
+                        limit: { type: 'number' }
+                    },
+                    required: ['action']
+                }
+            });
+        }
+
+        return defs;
     }
 
     public async execute(toolName: string, args: any): Promise<ToolResponse> {
-        // 1. Direct Intent Dispatch
-        if (this.isIntentTool(toolName)) {
-            return await this.dispatchIntent(toolName, args);
-        }
-
-        // 2. Backward Compatibility Router for Legacy Tool Names
-        return await this.dispatchLegacyTool(toolName, args);
-    }
-
-    private async dispatchIntent(toolName: string, args: any): Promise<ToolResponse> {
-        const action = args?.action;
+        const cleanArgs = args || {};
+        const action = String(cleanArgs.action || '').toLowerCase();
 
         switch (toolName) {
-            case 'scene_manage': {
-                if (action === 'tree_graph' || action === 'flow') {
-                    const nexusTools = this.tools['nexus'];
-                    if (nexusTools) {
-                        return await nexusTools.getTreeGraph({
-                            type: 'scene_flow',
-                            target: args?.scenePath || args?.sceneName || args?.name,
-                            nodePath: args?.filterNode || args?.nodePath,
-                            format: args?.format || 'both',
-                            maxDepth: args?.maxDepth
-                        });
-                    }
-                }
-
-                const sceneTools = this.tools['scene'];
-                if (!sceneTools) throw new Error('Scene tools not initialized');
-
-                if (action === 'hierarchy') {
-                    return await sceneTools.getSceneHierarchy(args?.includeComponents);
-                }
-                if (action === 'inspect') {
-                    return await sceneTools.inspectScene(args);
-                }
-                if (action === 'inspect_headless') {
-                    return await sceneTools.execute('scene_inspect_headless', args);
-                }
-                if (action === 'edit_headless' || action === 'batch_edit_headless') {
-                    return await sceneTools.execute('scene_edit_headless', args);
-                }
-                if (action === 'stats') {
-                    return await sceneTools.handleQuerySystem({ action: 'get_stats' });
-                }
-                if (action === 'execute_script' || action === 'execute_scene_script' || action === 'execute_component_method' || action === 'eval_script' || action === 'eval' || action === 'scene_script_run') {
-                    return await sceneTools.handleExecutionControl(args);
-                }
-                return await sceneTools.handleSceneManagement(args);
-            }
-
-            case 'node_manage': {
-                const nodeTools = this.tools['node'];
-                if (!nodeTools) throw new Error('Node tools not initialized');
-
-                const hasTargetFile = Boolean(args?.targetFile || args?.scenePath || args?.prefabPath || args?.file);
-                if (hasTargetFile || action?.endsWith('_headless') || action === 'edit_headless') {
-                    return await nodeTools.execute('node_manage', args);
-                }
-
-                const targetUuid = args?.nodeUuid || args?.uuid;
-
-                if (action === 'query') {
-                    const queryType = args?.queryType || 'find_by_name';
-                    return await nodeTools.handleNodeQuery({
-                        action: queryType,
-                        name: args?.name,
-                        pattern: args?.name || args?.path,
-                        uuid: targetUuid,
-                        maxDepth: args?.maxDepth
-                    });
-                }
-                if (action === 'create' || action === 'delete' || action === 'duplicate') {
-                    return await nodeTools.handleNodeLifecycle({
-                        action,
-                        name: args?.name,
-                        parent: args?.parentUuid,
-                        uuid: targetUuid,
-                        is2D: args?.is2D
-                    });
-                }
-                if (action === 'transform') {
-                    return await nodeTools.handleNodeTransform({
-                        uuid: targetUuid,
-                        position: args?.position,
-                        rotation: args?.rotation,
-                        scale: args?.scale,
-                        size: args?.size,
-                        anchor: args?.anchor
-                    });
-                }
-                if (action === 'reparent') {
-                    return await nodeTools.handleNodeHierarchy({
-                        action: 'move',
-                        nodeUuid: targetUuid,
-                        newParentUuid: args?.newParentUuid || args?.parentUuid
-                    });
-                }
-                if (action === 'set_active') {
-                    return await nodeTools.handleNodePropertyManagement({
-                        action: 'set_active',
-                        nodeUuid: targetUuid,
-                        active: args?.active
-                    });
-                }
-                if (action === 'clipboard') {
-                    return await nodeTools.handleNodeClipboard({
-                        action: args?.clipboardAction || 'copy',
-                        nodeUuid: targetUuid
-                    });
-                }
-                if (action === 'emit_event') {
-                    return await nodeTools.handleEmitNodeEvent(args);
-                }
-                if (action === 'simulate_click') {
-                    const compTools = this.tools['component'];
-                    if (compTools) return await compTools.handleSimulateButtonClick(args);
-                }
-                if (action === 'find_nodes') {
-                    return await nodeTools.handleFindNodes(args);
-                }
-                if (action === 'node_tree') {
-                    return await nodeTools.handleNodeTree(args);
-                }
-                return await nodeTools.handleNodeTransform({ uuid: targetUuid, ...args });
-            }
-
-            case 'component_manage': {
-                const compTools = this.tools['component'];
-                if (!compTools) throw new Error('Component tools not initialized');
-
-                const hasTargetFile = Boolean(args?.targetFile || args?.scenePath || args?.prefabPath || args?.file);
-                if (hasTargetFile || action?.endsWith('_headless') || action === 'edit_headless') {
-                    return await compTools.execute('component_manage', args);
-                }
-
-                if (action === 'add' || action === 'remove') {
-                    return await compTools.handleComponentManage({
-                        action,
-                        nodeUuid: args?.nodeUuid,
-                        componentType: args?.componentType,
-                        componentIndex: args?.componentIndex
-                    });
-                }
-                if (action === 'get' || action === 'list_types') {
-                    return await compTools.handleComponentQuery({
-                        action: action === 'list_types' ? 'available_types' : 'list',
-                        nodeUuid: args?.nodeUuid,
-                        componentType: args?.componentType,
-                        category: args?.category
-                    });
-                }
-                if (action === 'set_property') {
-                    return await compTools.setComponentProperties(args);
-                }
-                if (action === 'update') {
-                    return await compTools.updateComponent(args);
-                }
-                if (action === 'bind_event') {
-                    return await compTools.configureClickEvent(args);
-                }
-                if (action === 'query_class_info') {
-                    return await compTools.queryClassInfo(args);
-                }
-                if (action === 'invoke_method') {
-                    return await compTools.handleInvokeMethod(args);
-                }
-                if (action === 'simulate_click') {
-                    return await compTools.handleSimulateButtonClick(args);
-                }
-                if (action === 'regenerate_polygon_2d') {
-                    return await compTools.handleRegeneratePolygon2D(args);
-                }
-                if (action === 'particle_control') {
-                    return await compTools.handleParticleControl(args);
-                }
-                return await compTools.updateComponent(args);
-            }
-
-            case 'prefab_manage': {
-                const prefabTools = this.tools['prefab'];
-                if (!prefabTools) throw new Error('Prefab tools not initialized');
-
-                if (action === 'diff') {
-                    return await prefabTools.diff(args);
-                }
-                if (action === 'inspect_headless') {
-                    return await prefabTools.inspectHeadless(args);
-                }
-                if (action === 'batch_edit_headless' || action === 'edit_headless') {
-                    const files = args?.files || (args?.targetFile || args?.prefabPath ? [args.targetFile || args.prefabPath] : []);
-                    return await prefabTools.batchEditHeadless({ ...args, files });
-                }
-                if (action === 'list' || action === 'info' || action === 'validate') {
-                    return await prefabTools.handlePrefabBrowse(args);
-                }
-                if (action === 'create' || action === 'delete') {
-                    return await prefabTools.handlePrefabLifecycle(args);
-                }
-                if (action === 'instantiate' || action === 'unlink' || action === 'apply' || action === 'revert') {
-                    return await prefabTools.handlePrefabInstance(args);
-                }
-                if (action === 'enter' || action === 'exit' || action === 'save' || action === 'atomic_edit') {
-                    return await prefabTools.handlePrefabEdit(args);
-                }
-                return await prefabTools.handlePrefabBrowse(args);
-            }
-
-            case 'ui_builder': {
-                const uiTools = this.tools['uiBuilder'];
-                if (!uiTools) throw new Error('UIBuilder tools not initialized');
-                return await uiTools.execute('ui_builder', args);
-            }
-
-            case 'anim_manage': {
-                if (action?.startsWith('graph_')) {
-                    const animgraphTools = this.tools['animgraph'];
-                    if (!animgraphTools) throw new Error('Animgraph tools not initialized');
-                    const mappedAction = action.replace('graph_', '');
-                    return await animgraphTools.execute('manage', { ...args, action: mappedAction, value: args.value ?? args.variableValue });
-                }
-
-                // Clip timeline or FBX slicing operations
-                const animationTools = this.tools['animation'];
-                if (animationTools) {
-                    return await animationTools.execute('animation_editor', args);
-                }
-
-                const animTools = this.tools['animgraph'];
-                if (!animTools) throw new Error('Animation tools not initialized');
-                return await animTools.execute('manage', args);
-            }
-
-            case 'asset_manage': {
-                const assetTools = this.tools['assetAdvanced'];
-                if (!assetTools) throw new Error('Asset tools not initialized');
-
-                if (action === 'resolve') {
-                    return await assetTools.handleAssetQuery({ action: 'resolve', assetPath: args?.assetPath || args?.url });
-                }
-                if (action === 'query') {
-                    return await assetTools.handleAssetQuery(args);
-                }
-                if (action === 'create' || action === 'reimport') {
-                    return await assetTools.handleAssetOperations({ action, url: args?.url || args?.assetPath, ...args });
-                }
-                if (action === 'delete' || action === 'import' || action === 'save_meta' || action === 'trace_references' || action === 'repair_broken_references') {
-                    return await assetTools.handleAssetManage(args);
-                }
-                if (action === 'query_effects' || action === 'query_effect' || action === 'query_material' || action === 'save_material' || action === 'query_serialized_data' || action === 'save_serialized_data') {
-                    return await assetTools.handleAssetManage(args);
-                }
-                if (action === 'dependencies' || action === 'uuid_to_url' || action === 'url_to_uuid') {
-                    return await assetTools.handleAssetAnalyze(args);
-                }
-                if (action === 'refresh' || action === 'check_ready') {
-                    return await assetTools.handleAssetSystem(args);
-                }
-                return await assetTools.handleAssetQuery(args);
-            }
-
-            case 'knowledge_query': {
-                const knowTools = this.tools['knowledge'];
-                if (!knowTools) throw new Error('Knowledge tools not initialized');
-                return await knowTools.execute('knowledge_query', args);
-            }
-
-            case 'validation_manage': {
-                const valTools = this.tools['validation'];
-                if (!valTools) throw new Error('Validation tools not initialized');
-                return await valTools.handleValidationManage(args);
-            }
-
-            case 'batch_execute': {
-                const batchTools = this.tools['batch'];
-                if (!batchTools) throw new Error('Batch tools not initialized');
-                return await batchTools.execute('batch_execute', args);
-            }
-
-            case 'project_manage': {
-                const projTools = this.tools['project'];
-                const debugTools = this.tools['debug'];
-
-                if (action === 'compile_watch') {
-                    if (debugTools) return await debugTools.execute('compile_status', args);
-                }
-                if (action === 'open_build_panel') {
-                    return await projTools.handleBuildSystem({ action: 'open_build_panel' });
-                }
-                return await projTools.handleProjectManage(args);
-            }
-
-            case 'scene_view_control': {
-                const sceneView = this.tools['sceneView'];
-                const refImg = this.tools['referenceImage'];
-
-                if (action === 'reference_image') {
-                    if (refImg) return await refImg.handleReferenceImageControl(args);
-                }
-                if (action === 'screenshot' || action === 'capture_screenshot') {
-                    return await sceneView.handleScreenshot(args);
-                }
-                if (action === 'selection_query' || action === 'query_selection') {
-                    return await sceneView.handleSelectionQuery();
-                }
-                if (action === 'selection_set' || action === 'set_selection') {
-                    return await sceneView.handleSelectionSet(args);
-                }
-                if (action === 'grid_toggle') {
-                    return await sceneView.handleGridControl(args);
-                }
-                if (action === 'gizmo_mode') {
-                    return await sceneView.handleGizmoControl(args);
-                }
-                return await sceneView.handleCameraControl(args);
-            }
-
-            case 'spine_manage': {
-                const compTools = this.tools['component'];
-                if (!compTools) throw new Error('Component tools not initialized');
-
-                if (action === 'setup_rig' || !action) {
-                    return await compTools.handleSpineSetup(args);
-                }
-                if (action === 'set_animation') {
-                    return await compTools.setComponentProperties({
-                        nodeUuid: args?.nodeUuid,
-                        componentType: 'sp.Skeleton',
-                        property: 'animation',
-                        value: args?.animationName
-                    });
-                }
-                if (action === 'set_skin') {
-                    return await compTools.setComponentProperties({
-                        nodeUuid: args?.nodeUuid,
-                        componentType: 'sp.Skeleton',
-                        property: 'defaultSkin',
-                        value: args?.skinName
-                    });
-                }
-                return await compTools.handleSpineSetup(args);
-            }
-
-            case 'debug_manage': {
-                const debugTools = this.tools['debug'];
-                if (!debugTools) throw new Error('Debug tools not initialized');
-
-                if (action === 'get_logs' || action === 'clear_logs') {
-                    return await debugTools.handleDebugConsole({ action: action === 'clear_logs' ? 'clear' : 'get_logs', ...args });
-                }
-                if (action === 'read_log_file') {
-                    return await debugTools.handleDebugLogs(args);
-                }
-                if (action === 'system_info') {
-                    return await debugTools.handleDebugSystem({ action: 'editor_info' });
-                }
-                if (action === 'compile_status') {
-                    return await debugTools.getCompileStatus(args);
-                }
-                if (action === 'profiler_snapshot') {
-                    return await debugTools.getProfilerSnapshot(args);
-                }
-                return await debugTools.handleDebugConsole(args);
-            }
-
-            case 'preferences_manage': {
-                const prefTools = this.tools['preferences'];
-                if (!prefTools) throw new Error('Preferences tools not initialized');
-                return await prefTools.handlePreferencesManage(args);
-            }
-
-            case 'broadcast_manage': {
-                const bcTools = this.tools['broadcast'];
-                if (!bcTools) throw new Error('Broadcast tools not initialized');
-                if (action === 'history' || action === 'get_log') {
-                    return await bcTools.execute('broadcast_log_management', { action: 'get_log', limit: args?.limit });
-                }
-                if (action === 'clear' || action === 'clear_log') {
-                    return await bcTools.execute('broadcast_log_management', { action: 'clear_log' });
-                }
-                if (action === 'subscribe' || action === 'start_listening') {
-                    return await bcTools.execute('broadcast_listener_management', { action: 'start_listening', messageType: args?.channel });
-                }
-                if (action === 'listeners' || action === 'get_active_listeners') {
-                    return await bcTools.execute('broadcast_listener_management', { action: 'get_active_listeners' });
-                }
-                return await bcTools.execute('broadcast_log_management', { action: 'get_log' });
-            }
-
-            case 'nexus_manage':
-            case 'nexus_get_tree_graph': {
-                const nexusTools = this.tools['nexus'];
-                if (!nexusTools) throw new Error('Nexus tools not initialized');
-
-                if (action === 'batch_query') {
-                    return await nexusTools.handleBatchQuery(args);
-                }
-
-                if (!isNexusAvailable()) {
-                    return {
-                        success: false,
-                        error: 'pts-nexus extension is not installed or is disabled in the project.'
-                    };
-                }
-                if (toolName === 'nexus_get_tree_graph') {
-                    return await nexusTools.execute('nexus_get_tree_graph', args);
-                }
-                return await nexusTools.execute('nexus_manage', args);
-            }
-
-            case 'browser_manage': {
-                if (!isChromiumAvailable()) {
-                    return {
-                        success: false,
-                        error: 'Playwright Chromium is not installed. Run "npx playwright install chromium" in your terminal to enable browser testing tools.',
-                        instruction: 'Please install Playwright Chromium via "npx playwright install chromium" to use automated game testing.'
-                    };
-                }
-                const browserTools = this.tools['browser'];
-                if (!browserTools) throw new Error('Browser tools not initialized');
-                return await browserTools.execute('browser_manage', args);
-            }
-
-            case 'ecs_manage': {
-                if (!isEcsAvailable()) {
-                    return {
-                        success: false,
-                        error: 'pts-ecs extension is not installed or is disabled in the current project.'
-                    };
-                }
-                const ecsTools = this.tools['ecs'];
-                if (!ecsTools) throw new Error('ECS tools not initialized');
-                return await ecsTools.execute('ecs_manage', args);
-            }
-
-            case 'pts_asset_manage': {
-                if (!isPtsAssetAvailable()) {
-                    return {
-                        success: false,
-                        error: 'pts-asset extension is not installed or is disabled in the current project.'
-                    };
-                }
-                const ptsAssetTools = this.tools['ptsAsset'];
-                if (!ptsAssetTools) throw new Error('pTS Asset tools not initialized');
-                return await ptsAssetTools.execute('pts_asset_manage', args);
-            }
-
+            case 'scene_manage':
+                return await this.tools.scene.execute(action || 'get_current', cleanArgs);
+            case 'node_manage':
+                return await this.tools.node.execute(action || 'query', cleanArgs);
+            case 'component_manage':
+                return await this.tools.component.execute(action || 'get', cleanArgs);
+            case 'prefab_manage':
+                return await this.tools.prefab.execute(action || 'list', cleanArgs);
+            case 'ui_builder':
+                return await this.tools.uiBuilder.execute(action || 'build_tree', cleanArgs);
+            case 'anim_manage':
+                return await this.tools.animation.execute(action || 'clip_inspect', cleanArgs);
+            case 'asset_manage':
+                return await this.tools.assetAdvanced.execute(action || 'query', cleanArgs);
+            case 'knowledge_query':
+                return await this.tools.knowledge.execute(action || 'list_topics', cleanArgs);
+            case 'validation_manage':
+                return await this.tools.validation.execute(action || 'check_scene', cleanArgs);
+            case 'batch_execute':
+            case 'editor_batch_execute':
+                return await this.tools.batch.execute('execute', cleanArgs);
+            case 'project_manage':
+                return await this.tools.project.execute(action || 'get_info', cleanArgs);
+            case 'scene_view_control':
+                return await this.tools.sceneView.execute(action || 'selection_query', cleanArgs);
+            case 'spine_manage':
+            case 'spine_setup':
+                return await this.tools.component.execute(action || 'setup_rig', cleanArgs);
+            case 'debug_manage':
+                return await this.tools.debug.execute(action || 'get_logs', cleanArgs);
+            case 'preferences_manage':
+                return await this.tools.preferences.execute(action || 'get', cleanArgs);
+            case 'broadcast_manage':
+                return await this.tools.broadcast.execute(action || 'history', cleanArgs);
+            case 'browser_manage':
+                return await this.tools.browser.execute(action || 'status', cleanArgs);
             default:
-                throw new Error(`Unknown intent tool: ${toolName}`);
-        }
-    }
-
-    private async dispatchLegacyTool(toolName: string, args: any): Promise<ToolResponse> {
-        const opts = args?.options || args || {};
-
-        // Cocos-CLI MCP and Editor UI Tool Aliases
-        if (toolName === 'editor-capture-screenshot' || toolName === 'editor_capture_screenshot') {
-            return await this.dispatchIntent('scene_view_control', { action: 'screenshot', target: opts.target || 'scene', maxWidth: opts.maxWidth });
-        }
-        if (toolName === 'editor-query-selection' || toolName === 'editor_query_selection') {
-            return await this.dispatchIntent('scene_view_control', { action: 'selection_query' });
-        }
-        if (toolName === 'editor-set-selection' || toolName === 'editor_set_selection') {
-            return await this.dispatchIntent('scene_view_control', { action: 'selection_set', ...opts });
-        }
-        if (toolName === 'scripts-check-typescript' || toolName === 'scripts_check_typescript') {
-            return await this.dispatchIntent('project_manage', { action: 'check_typescript', ...opts });
-        }
-        if (toolName === 'preview-query-state' || toolName === 'preview_query_state') {
-            return await this.dispatchIntent('project_manage', { action: 'preview_state' });
-        }
-        if (toolName === 'preview-start' || toolName === 'preview_start') {
-            return await this.dispatchIntent('project_manage', { action: 'preview_start', mode: opts.mode || 'gameView' });
-        }
-        if (toolName === 'preview-stop' || toolName === 'preview_stop') {
-            return await this.dispatchIntent('project_manage', { action: 'preview_stop' });
-        }
-        if (toolName === 'preview-pause' || toolName === 'preview_pause') {
-            return await this.dispatchIntent('project_manage', { action: 'preview_pause' });
-        }
-        if (toolName === 'preview-resume' || toolName === 'preview_resume') {
-            return await this.dispatchIntent('project_manage', { action: 'preview_resume' });
-        }
-        if (toolName === 'scene-invoke-component-method' || toolName === 'invoke_component_method') {
-            return await this.dispatchIntent('component_manage', {
-                action: 'invoke_method',
-                componentPath: opts.componentPath,
-                method: opts.method,
-                args: opts.args
-            });
-        }
-        if (toolName === 'scene-simulate-button-click' || toolName === 'simulate_button_click') {
-            return await this.dispatchIntent('component_manage', { action: 'simulate_click', nodePath: opts.nodePath || opts.nodeUuid });
-        }
-        if (toolName === 'scene-emit-node-event' || toolName === 'emit_node_event') {
-            return await this.dispatchIntent('node_manage', {
-                action: 'emit_event',
-                nodePath: opts.nodePath || opts.nodeUuid,
-                eventName: opts.eventName,
-                payload: opts.payload
-            });
-        }
-        if (toolName === 'scene-find-nodes' || toolName === 'find_nodes') {
-            return await this.dispatchIntent('node_manage', { action: 'find_nodes', options: opts });
-        }
-        if (toolName === 'scene-query-node-tree' || toolName === 'node_tree') {
-            return await this.dispatchIntent('node_manage', { action: 'node_tree', options: opts });
-        }
-        if (toolName === 'scene-regenerate-polygon-2d-points' || toolName === 'regenerate_polygon_2d') {
-            return await this.dispatchIntent('component_manage', { action: 'regenerate_polygon_2d', ref: opts.path || opts.nodePath || opts.nodeUuid, record: opts.record });
-        }
-        if (toolName.startsWith('particle-') || toolName.startsWith('particle_')) {
-            const cmd = toolName.replace(/^particle[-_]/, '');
-            if (cmd === 'query-play-info' || cmd === 'query_play_info') {
-                return await this.dispatchIntent('component_manage', { action: 'particle_control', command: 'query', ...opts });
-            }
-            if (cmd === 'set-play-speed' || cmd === 'set_play_speed') {
-                return await this.dispatchIntent('component_manage', { action: 'particle_control', command: 'set_speed', speed: opts.speed, ...opts });
-            }
-            return await this.dispatchIntent('component_manage', { action: 'particle_control', command: cmd, ...opts });
-        }
-        if (toolName === 'assets-material-query-all-effects') {
-            return await this.dispatchIntent('asset_manage', { action: 'query_effects' });
-        }
-        if (toolName === 'assets-material-query-effect') {
-            return await this.dispatchIntent('asset_manage', { action: 'query_effect', effectNameOrUuid: opts.effectNameOrUuid || opts.name || opts.uuid });
-        }
-        if (toolName === 'assets-material-query') {
-            return await this.dispatchIntent('asset_manage', { action: 'query_material', target: opts.uuidOrUrlOrPath || opts.url || opts.uuid });
-        }
-        if (toolName === 'assets-material-save') {
-            return await this.dispatchIntent('asset_manage', { action: 'save_material', target: opts.uuidOrUrlOrPath || opts.url || opts.uuid, patch: opts.patch });
-        }
-        if (toolName === 'assets-query-serialized-data') {
-            return await this.dispatchIntent('asset_manage', { action: 'query_serialized_data', target: opts.uuidOrUrlOrPath || opts.url || opts.uuid });
-        }
-        if (toolName === 'assets-save-serialized-data') {
-            return await this.dispatchIntent('asset_manage', { action: 'save_serialized_data', target: opts.uuidOrUrlOrPath || opts.url || opts.uuid, patch: opts.patch });
-        }
-        if (toolName === 'scene-query-current') {
-            return await this.dispatchIntent('scene_manage', { action: 'get_current' });
-        }
-        if (toolName === 'scene-open') {
-            return await this.dispatchIntent('scene_manage', { action: 'open', scenePath: opts.path || opts.scenePath });
-        }
-        if (toolName === 'scene-save') {
-            return await this.dispatchIntent('scene_manage', { action: 'save' });
-        }
-        if (toolName === 'scene-close') {
-            return await this.dispatchIntent('scene_manage', { action: 'close' });
-        }
-        if (toolName === 'scene-create') {
-            return await this.dispatchIntent('scene_manage', { action: 'create', sceneName: opts.name });
-        }
-        if (toolName === 'scene-query-node') {
-            return await this.dispatchIntent('node_manage', { action: 'query', nodeUuid: opts.nodeId || opts.uuid });
-        }
-        if (toolName === 'scene-create-node-by-type') {
-            return await this.dispatchIntent('node_manage', { action: 'create', name: opts.name, parentUuid: opts.parentNodeId });
-        }
-        if (toolName === 'scene-delete-node') {
-            return await this.dispatchIntent('node_manage', { action: 'delete', nodeUuid: opts.nodeId || opts.uuid });
-        }
-        if (toolName === 'scene-add-component') {
-            return await this.dispatchIntent('component_manage', { action: 'add', nodeUuid: opts.nodeId || opts.uuid, componentType: opts.componentType });
-        }
-        if (toolName === 'scene-delete-component') {
-            return await this.dispatchIntent('component_manage', { action: 'remove', nodeUuid: opts.nodeId || opts.uuid, componentType: opts.componentType });
-        }
-        if (toolName === 'assets-query-asset-info') {
-            return await this.dispatchIntent('asset_manage', { action: 'resolve', assetPath: opts.url || opts.uuid });
-        }
-        if (toolName === 'assets-refresh') {
-            return await this.dispatchIntent('asset_manage', { action: 'refresh' });
+                break;
         }
 
-        // Direct tool aliases
-        if (toolName === 'nexus_get_tree_graph' || toolName === 'get_tree_graph' || toolName === 'query_tree') {
-            return await this.dispatchIntent('nexus_manage', { action: 'get_tree_graph', ...args });
+        // Support legacy/headless aliases seamlessly
+        if (toolName === 'inspect_headless' || toolName === 'edit_headless') {
+            return await HeadlessEditTools.getInstance().execute(toolName, cleanArgs);
         }
-        if (toolName === 'nexus_scan_network' || toolName === 'scan_network') {
-            return await this.dispatchIntent('nexus_manage', { action: 'scan_network', ...args });
+        if (toolName === 'prefab_diff') {
+            return await this.tools.prefab.execute('diff', cleanArgs);
         }
-        if (toolName === 'nexus_query_event' || toolName === 'query_event') {
-            return await this.dispatchIntent('nexus_manage', { action: 'query_event', ...args });
-        }
-        if (toolName === 'nexus_generate_html' || toolName === 'generate_html') {
-            return await this.dispatchIntent('nexus_manage', { action: 'generate_html', ...args });
-        }
-        if (toolName === 'batch_execute' || toolName === 'editor_batch_execute') {
-            return await this.dispatchIntent('batch_execute', args);
-        }
-        if (toolName === 'animgraph_manage' || toolName === 'animation_editor') {
-            return await this.dispatchIntent('anim_manage', args);
-        }
-        if (toolName === 'spine_setup') {
-            return await this.dispatchIntent('spine_manage', { action: 'setup_rig', ...args });
-        }
-        if (toolName === 'compile_status' || toolName === 'editor_compile_status') {
-            return await this.dispatchIntent('project_manage', { action: 'compile_watch', ...args });
-        }
-        if (toolName === 'inspect_scene' || toolName === 'scene_inspect_scene') {
-            return await this.dispatchIntent('scene_manage', { action: 'inspect', ...args });
-        }
-        if (toolName === 'get_mcp_guide' || toolName === 'mcp_doc_query' || toolName === 'check_agents_doc' || toolName === 'sync_agents_doc') {
-            return await this.dispatchIntent('knowledge_query', { action: toolName === 'mcp_doc_query' ? 'get_mcp_guide' : toolName, ...args });
-        }
-        if (toolName === 'check_scene' || toolName === 'check_assets' || toolName === 'check_viewport' ||
-            toolName === 'check_physics' || toolName === 'validation_check_physics' ||
-            toolName === 'capture_snapshot' || toolName === 'diff_snapshot' || toolName === 'list_snapshots' ||
-            toolName === 'restore_snapshot' || toolName === 'validate_json_params') {
-            return await this.dispatchIntent('validation_manage', { action: toolName === 'validate_json_params' ? 'validate_json' : toolName, ...args });
-        }
-        if (toolName === 'prefab_diff' || toolName === 'diff_prefab' || toolName === 'diff_prefabs') {
-            return await this.dispatchIntent('prefab_manage', { action: 'diff', ...args });
-        }
-        if (toolName === 'inspect_headless' || toolName === 'prefab_inspect_headless' || toolName === 'scene_inspect_headless') {
-            const isScene = String(args?.targetFile || args?.scenePath).endsWith('.scene');
-            return await this.dispatchIntent(isScene ? 'scene_manage' : 'prefab_manage', { action: 'inspect_headless', ...args });
-        }
-        if (toolName === 'batch_edit_headless' || toolName === 'prefab_batch_edit_headless' || toolName === 'edit_headless' || toolName === 'scene_edit_headless') {
-            const isScene = String(args?.targetFile || args?.scenePath).endsWith('.scene');
-            return await this.dispatchIntent(isScene ? 'scene_manage' : 'prefab_manage', { action: 'edit_headless', ...args });
-        }
-        if (toolName === 'batch_query' || toolName === 'nexus_batch_query') {
-            return await this.dispatchIntent('nexus_manage', { action: 'batch_query', ...args });
-        }
-        if (toolName === 'trace_references' || toolName === 'asset_trace_references' || toolName === 'repair_broken_references' || toolName === 'asset_repair_broken_references') {
-            return await this.dispatchIntent('asset_manage', { action: toolName.includes('repair') ? 'repair_broken_references' : 'trace_references', ...args });
-        }
-        if (toolName === 'profiler_snapshot' || toolName === 'debug_profiler_snapshot') {
-            return await this.dispatchIntent('debug_manage', { action: 'profiler_snapshot', ...args });
-        }
-        if (toolName.startsWith('browser_') || toolName === 'browser_tap' || toolName === 'browser_swipe' ||
-            toolName === 'browser_tap_node' || toolName === 'browser_swipe_nodes' || toolName === 'browser_load_scene' ||
-            toolName === 'browser_eval' || toolName === 'browser_screenshot') {
-            const subAction = toolName.replace(/^browser_/, '');
-            const action = ['status', 'launch', 'navigate', 'tap', 'swipe', 'tap_node', 'swipe_nodes', 'load_scene', 'eval', 'screenshot', 'get_logs', 'close'].includes(subAction) ? subAction : args?.action || 'status';
-            return await this.dispatchIntent('browser_manage', { action, ...args });
+        if (toolName === 'component_get_components') {
+            return await this.tools.component.execute('get', cleanArgs);
         }
 
-        // 1. Direct match from registered tool definitions map (O(1))
-        const directToolSet = this.toolMap.get(toolName);
-        if (directToolSet && typeof directToolSet.execute === 'function') {
-            try {
-                return await directToolSet.execute(toolName, args);
-            } catch (err: any) {
-                if (err && err.message && (err.message.includes('Unknown') || err.message.includes('unknown')) && toolName.includes('_')) {
-                    const method = toolName.split('_').slice(1).join('_');
-                    try {
-                        return await directToolSet.execute(method, args);
-                    } catch {}
-                }
-                throw err;
-            }
-        }
-
-        // 2. Gameplay driver alias matching (tap <-> game_tap, eval <-> game_eval, etc.)
-        const gameTools = this.tools['game'];
-        if (gameTools && typeof gameTools.execute === 'function') {
-            const gameToolNames = new Set([
-                'tap', 'swipe', 'tap_node', 'screenshot', 'query_state', 'eval',
-                'game_tap', 'game_swipe', 'game_tap_node', 'game_screenshot', 'game_query_state', 'game_eval'
-            ]);
-            if (gameToolNames.has(toolName)) {
-                return await gameTools.execute(toolName, args);
-            }
-        }
-
-        // 3. Category prefix mapping fallback
         const parts = toolName.split('_');
-        const prefix = parts[0];
-        const method = parts.slice(1).join('_');
-
-        const categoryMap: Record<string, string> = {
-            scene: 'scene',
-            node: 'node',
-            component: 'component',
-            prefab: 'prefab',
-            project: 'project',
-            debug: 'debug',
-            preferences: 'preferences',
-            server: 'server',
-            broadcast: 'broadcast',
-            sceneView: 'sceneView',
-            scene_view: 'sceneView',
-            referenceImage: 'referenceImage',
-            reference_image: 'referenceImage',
-            asset: 'assetAdvanced',
-            assetAdvanced: 'assetAdvanced',
-            validation: 'validation',
-            game: 'game',
-            animgraph: 'animgraph',
-            animation: 'animation',
-            batch: 'batch',
-            knowledge: 'knowledge',
-            ui: 'uiBuilder',
-            uiBuilder: 'uiBuilder',
-            nexus: 'nexus',
-            browser: 'browser',
-            ecs: 'ecs'
-        };
-
-        const targetCat = categoryMap[prefix] || prefix;
-        const targetToolSet = this.tools[targetCat];
-
-        if (targetToolSet && typeof targetToolSet.execute === 'function') {
-            try {
-                return await targetToolSet.execute(toolName, args);
-            } catch (err: any) {
-                if (err && err.message && (err.message.includes('Unknown') || err.message.includes('unknown'))) {
-                    try {
-                        return await targetToolSet.execute(method, args);
-                    } catch {}
-                } else {
-                    throw err;
-                }
-            }
+        const category = parts[0];
+        const subMethod = parts.slice(1).join('_');
+        if (this.tools[category] && typeof this.tools[category].execute === 'function') {
+            return await this.tools[category].execute(subMethod || 'manage', cleanArgs);
         }
 
-        // 4. Defensive search across all registered tools
-        for (const [catName, toolSet] of Object.entries(this.tools)) {
-            if (typeof toolSet?.execute === 'function') {
-                try {
-                    return await toolSet.execute(toolName, args);
-                } catch (err: any) {
-                    if (err && err.message && (err.message.includes('Unknown') || err.message.includes('unknown'))) {
-                        try {
-                            return await toolSet.execute(method, args);
-                        } catch {}
-                    }
-                }
-            }
-        }
-
-        throw new Error(`Tool "${toolName}" not found in Unified Intent or Legacy registries`);
+        return { success: false, error: `Unknown tool: ${toolName}` };
     }
 }
-

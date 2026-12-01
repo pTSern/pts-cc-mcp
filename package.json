@@ -1,164 +1,35 @@
 {
-    "$schema": "./@types/schema/package/index.json",
-    "package_version": 2,
-    "name": "pts-cc-mcp",
-    "version": "1.9.0",
-    "author": "pTS",
-    "editor": ">=3.8.6",
-    "scripts": {
-        "preinstall": "node ./scripts/preinstall.js",
-        "build": "tsc",
-        "watch": "tsc -w"
-    },
-    "description": "i18n:pts-cc-mcp.description",
-    "main": "./bootstrap.js",
-    "dependencies": {
-        "@modelcontextprotocol/sdk": "^1.32.1",
-        "fs-extra": "^11.3.0",
-        "playwright-core": "^1.64.1",
-        "uuid": "^9.0.1",
-        "vue": "^3.1.4",
-        "zod": "^3.25.76",
-        "zod-to-json-schema": "^3.25.2"
-    },
-    "devDependencies": {
-        "@cocos/creator-types": "^3.8.6",
-        "@types/fs-extra": "^9.0.5",
-        "@types/node": "^18.17.1",
-        "@types/uuid": "^9.0.8",
-        "typescript": "^5.8.2"
-    },
-    "panels": {
-        "default": {
-            "title": "i18n:pts-cc-mcp.panel_title",
-            "type": "dockable",
-            "main": "dist/panels/default",
-            "icon": "./static/icon.png",
-            "size": {
-                "min-width": 400,
-                "min-height": 300,
-                "width": 600,
-                "height": 500
-            }
-        }
-    },
-    "contributions": {
-        "scene": {
-            "script": "./dist/scene.js"
-        },
-        "menu": [
-            {
-                "path": "i18n:menu.extension/pTS-MCP",
-                "label": "i18n:pts-cc-mcp.open_panel",
-                "message": "open-panel"
-            }
-        ],
-        "messages": {
-            "open-panel": {
-                "methods": [
-                    "openPanel"
-                ]
-            },
-            "open-tool-manager": {
-                "methods": [
-                    "openToolManager"
-                ]
-            },
-            "start-server": {
-                "methods": [
-                    "startServer"
-                ]
-            },
-            "stop-server": {
-                "methods": [
-                    "stopServer"
-                ]
-            },
-            "restart-hub": {
-                "methods": [
-                    "restartHub"
-                ]
-            },
-            "get-hub-roster": {
-                "methods": [
-                    "getHubRoster"
-                ]
-            },
-            "get-server-status": {
-                "methods": [
-                    "getServerStatus"
-                ]
-            },
-            "update-settings": {
-                "methods": [
-                    "updateSettings"
-                ]
-            },
-            "getToolsList": {
-                "methods": [
-                    "getToolsList"
-                ]
-            },
-            "executeTool": {
-                "methods": [
-                    "executeTool"
-                ]
-            },
-            "get-server-settings": {
-                "methods": [
-                    "getServerSettings"
-                ]
-            },
-            "getToolManagerState": {
-                "methods": [
-                    "getToolManagerState"
-                ]
-            },
-            "createToolConfiguration": {
-                "methods": [
-                    "createToolConfiguration"
-                ]
-            },
-            "updateToolConfiguration": {
-                "methods": [
-                    "updateToolConfiguration"
-                ]
-            },
-            "deleteToolConfiguration": {
-                "methods": [
-                    "deleteToolConfiguration"
-                ]
-            },
-            "setCurrentToolConfiguration": {
-                "methods": [
-                    "setCurrentToolConfiguration"
-                ]
-            },
-            "updateToolStatus": {
-                "methods": [
-                    "updateToolStatus"
-                ]
-            },
-            "updateToolStatusBatch": {
-                "methods": [
-                    "updateToolStatusBatch"
-                ]
-            },
-            "exportToolConfiguration": {
-                "methods": [
-                    "exportToolConfiguration"
-                ]
-            },
-            "importToolConfiguration": {
-                "methods": [
-                    "importToolConfiguration"
-                ]
-            },
-            "getEnabledTools": {
-                "methods": [
-                    "getEnabledTools"
-                ]
-            }
-        }
+  "name": "pts-cc-mcp",
+  "version": "2.0.0",
+  "author": "pTS",
+  "editor": ">=2.4.0",
+  "description": "i18n:pts-cc-mcp.description",
+  "main": "./dist/main.js",
+  "scene-script": "./dist/scene.js",
+  "panel": {
+    "main": "./dist/panels/default/index.js",
+    "title": "i18n:pts-cc-mcp.panel_title",
+    "type": "dockable",
+    "icon": "./static/icon.png",
+    "resizable": true,
+    "min-width": 400,
+    "min-height": 340,
+    "width": 600,
+    "height": 540,
+    "save": true
+  },
+  "main-menu": {
+    "i18n:MAIN_MENU.package.title/pTS-MCP/i18n:pts-cc-mcp.open_panel": {
+      "message": "pts-cc-mcp:open-panel"
     }
+  },
+  "scripts": {
+    "build": "node ./scripts/build.js",
+    "test": "node ./scripts/verify-hub-2x-e2e.js"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "@types/node": "^14.18.63"
+  }
 }

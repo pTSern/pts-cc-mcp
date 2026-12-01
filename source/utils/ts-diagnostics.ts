@@ -1,11 +1,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
+import { getProjectRootPath } from './ipc-bridge';
 
 function exists(p: string): boolean {
     try {
         return fs.existsSync(p);
-    } catch (e) {
+    } catch {
         return false;
     }
 }
@@ -14,10 +15,10 @@ export function findTscCompiler(projectPath: string): string | null {
     const resources = (process as any).resourcesPath || (typeof Editor !== 'undefined' && Editor.App ? path.dirname(Editor.App.path) : '');
     const candidates = [
         path.join(projectPath, 'node_modules', 'typescript', 'bin', 'tsc'),
-        path.join(projectPath, 'extensions', 'pts-cc-mcp', 'node_modules', 'typescript', 'bin', 'tsc'),
-        path.join(resources, 'resources', '3d', 'engine', 'node_modules', 'typescript', 'bin', 'tsc'),
-        path.join(resources, 'resources', '3d', 'engine', 'node_modules', '@cocos', 'typescript', 'bin', 'tsc'),
+        path.join(projectPath, 'packages', 'pts-cc-mcp', 'node_modules', 'typescript', 'bin', 'tsc'),
+        path.join(resources, 'app.asar', 'node_modules', 'typescript', 'bin', 'tsc'),
         path.join(resources, 'app.asar.unpacked', 'node_modules', 'typescript', 'bin', 'tsc'),
+        path.join(resources, 'node_modules', 'typescript', 'bin', 'tsc')
     ];
     if (typeof Editor !== 'undefined' && Editor.App && Editor.App.path) {
         candidates.push(path.join(Editor.App.path, 'node_modules', 'typescript', 'bin', 'tsc'));
@@ -34,7 +35,7 @@ function runTsc(tsc: string, tsconfig: string, cwd: string): Promise<{ exitCode:
                 cwd,
                 env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }),
                 maxBuffer: 16 * 1024 * 1024,
-                timeout: 5 * 60 * 1000,
+                timeout: 5 * 60 * 1000
             },
             (error, stdout, stderr) => {
                 const exitCode = error && typeof (error as any).code === 'number' ? (error as any).code : (error ? 1 : 0);
@@ -74,24 +75,20 @@ export function parseTscOutput(output: string): Array<{ file: string; line: numb
             line: Number(m[2]),
             column: Number(m[3]),
             code: m[4],
-            message: m[5],
+            message: m[5]
         }));
 }
 
 export async function checkTypeScript(options: { maxErrors?: number; snippetLines?: number } = {}): Promise<TsCheckResult> {
-    const projectPath = typeof Editor !== 'undefined' && Editor.Project ? Editor.Project.path : process.cwd();
-    const candidateConfigs = [
-        path.join(projectPath, 'tsconfig.json'),
-        path.join(projectPath, 'temp', 'tsconfig.cocos.json')
-    ];
-    const tsconfig = candidateConfigs.find(exists);
-    if (!tsconfig) {
-        throw new Error('No tsconfig.json found in project.');
+    const projectPath = getProjectRootPath();
+    const tsconfig = path.join(projectPath, 'tsconfig.json');
+    if (!exists(tsconfig)) {
+        throw new Error('No tsconfig.json found in project root.');
     }
 
     const tsc = findTscCompiler(projectPath);
     if (!tsc) {
-        throw new Error('No TypeScript compiler (tsc) found in project or Cocos Creator distribution.');
+        throw new Error('No TypeScript compiler (tsc) found in project or Cocos Creator 2.4 installation.');
     }
 
     const started = Date.now();
@@ -109,7 +106,7 @@ export async function checkTypeScript(options: { maxErrors?: number; snippetLine
             line: d.line,
             column: d.column,
             code: d.code,
-            message: d.message,
+            message: d.message
         };
 
         if (snippetLines > 0 && exists(abs)) {
@@ -139,6 +136,6 @@ export async function checkTypeScript(options: { maxErrors?: number; snippetLine
         truncated: parsedErrors.length > errors.length,
         compiler: path.relative(projectPath, tsc).split(path.sep).join('/'),
         tsconfig: path.relative(projectPath, tsconfig).split(path.sep).join('/'),
-        durationMs: Date.now() - started,
+        durationMs: Date.now() - started
     };
 }

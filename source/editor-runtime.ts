@@ -8,18 +8,30 @@ import {
     getCurrentToolCallContext,
     McpRequestHeaders
 } from './tool-call-context';
-import { IntentDispatcher } from './tools/intent-dispatcher';
-import { isNexusAvailable } from './utils/nexus-checker';
+import { getProjectRootPath, getProjectUuid, queryAssetDb } from './utils/ipc-bridge';
 import { isChromiumAvailable } from './utils/chromium-checker';
-import { isEcsAvailable } from './utils/ecs-checker';
-import { isPtsAssetAvailable } from './utils/pts-asset-checker';
-
-declare const Editor: any;
+import { IntentDispatcher } from './tools/intent-dispatcher';
+import { SceneTools } from './tools/scene-tools';
+import { NodeTools } from './tools/node-tools';
+import { ComponentTools } from './tools/component-tools';
+import { PrefabTools } from './tools/prefab-tools';
+import { UIBuilderTools } from './tools/ui-builder-tools';
+import { AnimationTools } from './tools/animation-tools';
+import { AssetAdvancedTools } from './tools/asset-advanced-tools';
+import { ValidationTools } from './tools/validation-tools';
+import { BatchTools } from './tools/batch-tools';
+import { ProjectTools } from './tools/project-tools';
+import { SceneViewTools } from './tools/scene-view-tools';
+import { DebugTools } from './tools/debug-tools';
+import { PreferencesTools } from './tools/preferences-tools';
+import { BroadcastTools } from './tools/broadcast-tools';
+import { KnowledgeTools } from './tools/knowledge-tools';
+import { BrowserTools } from './tools/browser-tools';
 
 /**
- * In-editor tool execution runtime for Cocos Creator 3.x.
- * Separated from MCP HTTP transport so a single detached Hub Daemon can route
- * requests across multiple concurrent Cocos Creator editors.
+ * In-editor tool execution runtime for Cocos Creator 2.4.x (v2.4.5 - v2.4.12+).
+ * Separated from HTTP transport so the shared 2x Hub Daemon can route calls across
+ * multiple concurrent Creator 2.4 editors.
  */
 export class EditorToolRuntime {
     private settings: MCPServerSettings;
@@ -46,9 +58,9 @@ export class EditorToolRuntime {
         try {
             const pkgPath = path.join(__dirname, '..', 'package.json');
             const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-            return pkg.version || '1.9.0';
+            return pkg.version || '2.0.0';
         } catch {
-            return '1.9.0';
+            return '2.0.0';
         }
     }
 
@@ -58,40 +70,23 @@ export class EditorToolRuntime {
         engineVersion: string;
         extensionVersion: string;
     } {
-        let projectPath = '';
-        let projectUuid = '';
-        let engineVersion = '3.8.x';
+        const projectPath = getProjectRootPath();
+        let projectUuid = getProjectUuid();
+        let engineVersion = '2.4.x';
 
-        if (typeof Editor !== 'undefined') {
-            if (Editor.Project?.path) {
-                projectPath = Editor.Project.path;
-            }
-            if (Editor.Project?.uuid) {
-                projectUuid = Editor.Project.uuid;
-            }
-            if (Editor.versions?.editor) {
-                engineVersion = String(Editor.versions.editor);
-            } else if (Editor.versions?.cocos) {
-                engineVersion = String(Editor.versions.cocos);
-            }
+        if (typeof Editor !== 'undefined' && Editor.versions) {
+            const v = Editor.versions.CocosCreator || Editor.versions.editor || Editor.versions.cocos;
+            if (v) engineVersion = String(v);
         }
 
-        if (!projectPath) {
-            projectPath = path.resolve(__dirname, '../../..');
-        }
-
-        if (!projectUuid) {
-            try {
-                const projPkgPath = path.join(projectPath, 'package.json');
-                if (fs.existsSync(projPkgPath)) {
-                    const projPkg = JSON.parse(fs.readFileSync(projPkgPath, 'utf8'));
-                    if (projPkg.uuid) projectUuid = String(projPkg.uuid);
-                    if (engineVersion === '3.8.x' && projPkg.creator?.version) {
-                        engineVersion = String(projPkg.creator.version);
-                    }
-                }
-            } catch {}
-        }
+        try {
+            const projJsonPath = path.join(projectPath, 'project.json');
+            if (fs.existsSync(projJsonPath)) {
+                const pj = JSON.parse(fs.readFileSync(projJsonPath, 'utf8'));
+                if (!projectUuid && pj.id) projectUuid = String(pj.id);
+                if (engineVersion === '2.4.x' && pj.version) engineVersion = String(pj.version);
+            }
+        } catch {}
 
         return {
             projectPath,
@@ -102,130 +97,51 @@ export class EditorToolRuntime {
     }
 
     public initializeTools(): void {
-        try {
-            console.log('[EditorToolRuntime] Initializing tools...');
-            // Invalidate only tool & utility caches (keep hub/editor-client sockets intact)
-            Object.keys(require.cache).forEach(cacheKey => {
-                const normalized = cacheKey.replace(/\\/g, '/');
-                if (
-                    normalized.includes('pts-cc-mcp') &&
-                    (normalized.includes('/tools/') || normalized.includes('/utils/'))
-                ) {
-                    delete require.cache[cacheKey];
-                }
-            });
-
-            const toolModules: Record<string, string> = {
-                scene: './tools/scene-tools',
-                node: './tools/node-tools',
-                component: './tools/component-tools',
-                prefab: './tools/prefab-tools',
-                project: './tools/project-tools',
-                debug: './tools/debug-tools',
-                preferences: './tools/preferences-tools',
-                broadcast: './tools/broadcast-tools',
-                sceneView: './tools/scene-view-tools',
-                referenceImage: './tools/reference-image-tools',
-                assetAdvanced: './tools/asset-advanced-tools',
-                validation: './tools/validation-tools',
-                nexus: './tools/nexus-tools',
-                animgraph: './tools/animgraph-tools',
-                animation: './tools/animation-tools',
-                batch: './tools/batch-tools',
-                knowledge: './tools/knowledge-tools',
-                uiBuilder: './tools/ui-builder-tools',
-                browser: './tools/browser-tools',
-                ecs: './tools/ecs-tools',
-                ptsAsset: './tools/pts-asset-tools'
-            };
-
-            this.tools = {};
-            for (const [key, modPath] of Object.entries(toolModules)) {
-                try {
-                    const resolved = require.resolve(modPath);
-                    delete require.cache[resolved];
-                    const mod = require(modPath);
-                    const exportKey = Object.keys(mod).find(k => k.toLowerCase().endsWith('tools')) || Object.keys(mod)[0];
-                    if (exportKey && typeof mod[exportKey] === 'function') {
-                        this.tools[key] = new mod[exportKey]();
-                    }
-                } catch (e) {
-                    console.error(`[EditorToolRuntime] Failed to load tool ${key}:`, e);
-                }
-            }
-
-            try {
-                const intentDispPath = require.resolve('./tools/intent-dispatcher');
-                delete require.cache[intentDispPath];
-                const { IntentDispatcher: FreshIntentDispatcher } = require('./tools/intent-dispatcher');
-                this.intentDispatcher = new FreshIntentDispatcher(this.tools);
-            } catch {
-                this.intentDispatcher = new IntentDispatcher(this.tools);
-            }
-            console.log('[EditorToolRuntime] Tools & Unified Intent Dispatcher initialized');
-        } catch (error) {
-            console.error('[EditorToolRuntime] Error initializing tools:', error);
-            throw error;
-        }
+        this.tools = {
+            scene: new SceneTools(),
+            node: new NodeTools(),
+            component: new ComponentTools(),
+            prefab: new PrefabTools(),
+            uiBuilder: new UIBuilderTools(),
+            animation: new AnimationTools(),
+            assetAdvanced: new AssetAdvancedTools(),
+            validation: new ValidationTools(),
+            batch: new BatchTools(),
+            project: new ProjectTools(),
+            sceneView: new SceneViewTools(),
+            debug: new DebugTools(),
+            preferences: new PreferencesTools(),
+            broadcast: new BroadcastTools(),
+            knowledge: new KnowledgeTools(),
+            browser: new BrowserTools()
+        };
+        this.intentDispatcher = new IntentDispatcher(this.tools);
     }
 
     public setupTools(): void {
-        this.toolsList = [];
-
-        if (this.intentDispatcher) {
-            const intentTools = this.intentDispatcher.getIntentTools();
-            if (!this.enabledTools || this.enabledTools.length === 0) {
-                this.toolsList = [...intentTools];
-            } else {
-                const enabledNames = new Set(this.enabledTools.map(t => t.name || `${t.category}_${t.name}`));
-                this.toolsList = intentTools.filter(tool => {
-                    if (enabledNames.has(tool.name)) return true;
-                    const baseCategory = tool.name.split('_')[0];
-                    for (const en of enabledNames) {
-                        if (en.startsWith(baseCategory) || en.startsWith(tool.name)) return true;
-                    }
-                    return false;
-                });
-                if (this.toolsList.length === 0) {
-                    this.toolsList = [...intentTools];
-                }
-            }
+        const all = this.intentDispatcher ? this.intentDispatcher.getIntentTools() : [];
+        if (!this.enabledTools || this.enabledTools.length === 0) {
+            this.toolsList = [...all];
         } else {
-            for (const [category, toolSet] of Object.entries(this.tools)) {
-                const tools = toolSet.getTools();
-                for (const tool of tools) {
-                    this.toolsList.push({
-                        name: `${category}_${tool.name}`,
-                        description: tool.description,
-                        inputSchema: tool.inputSchema
-                    });
-                }
+            const enabledNames = new Set(this.enabledTools.map(t => t.name || `${t.category}_${t.name}`));
+            this.toolsList = all.filter(t => enabledNames.has(t.name));
+            if (this.toolsList.length === 0) {
+                this.toolsList = [...all];
             }
         }
-
-        this.toolsList = this.filterOptionalTools(this.toolsList);
-    }
-
-    private filterOptionalTools(list: ToolDefinition[]): ToolDefinition[] {
-        const nexusActive = isNexusAvailable();
         const chromiumActive = isChromiumAvailable();
-        const ecsActive = isEcsAvailable();
-        const ptsAssetActive = isPtsAssetAvailable();
-
-        return list.filter(tool =>
-            (nexusActive || tool.name !== 'nexus_manage') &&
-            (chromiumActive || tool.name !== 'browser_manage') &&
-            (ecsActive || tool.name !== 'ecs_manage') &&
-            (ptsAssetActive || tool.name !== 'pts_asset_manage')
-        );
+        this.toolsList = this.toolsList.filter(t => chromiumActive || t.name !== 'browser_manage');
     }
 
     public getAvailableTools(): ToolDefinition[] {
-        return this.filterOptionalTools(this.toolsList).map(tool => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: sanitizeJsonSchemaForGemini(tool.inputSchema)
-        }));
+        const chromiumActive = isChromiumAvailable();
+        return this.toolsList
+            .filter(t => chromiumActive || t.name !== 'browser_manage')
+            .map(tool => ({
+                name: tool.name,
+                description: tool.description,
+                inputSchema: sanitizeJsonSchemaForGemini(tool.inputSchema)
+            }));
     }
 
     public updateEnabledTools(enabledTools: any[]): void {
@@ -241,30 +157,24 @@ export class EditorToolRuntime {
 
     public async getActiveScene(): Promise<string | undefined> {
         try {
-            if (typeof Editor !== 'undefined' && Editor.Message) {
-                const uuid = await Editor.Message.request('scene', 'query-current-scene');
-                if (uuid) {
-                    const info = await Editor.Message.request('asset-db', 'query-asset-info', uuid);
-                    return info?.url || info?.name || String(uuid);
-                }
+            if (typeof Editor !== 'undefined' && Editor.currentSceneUuid) {
+                const url = Editor.assetdb?.uuidToUrl ? Editor.assetdb.uuidToUrl(Editor.currentSceneUuid) : '';
+                return url || String(Editor.currentSceneUuid);
             }
         } catch {}
         return undefined;
     }
 
     public async readResource(params: any): Promise<any> {
-        if (typeof Editor === 'undefined' || !Editor.Message) {
-            return { error: 'Editor IPC unavailable' };
-        }
         const kind = params?.kind;
         if (kind === 'assets') {
-            const ccType = String(params?.ccType || '');
-            const assets = await Editor.Message.request('asset-db', 'query-assets', { ccType });
-            return assets || [];
+            const ccType = params?.ccType ? String(params.ccType) : null;
+            const res = await queryAssetDb<any[]>('queryAssets', 'db://assets/**/*', ccType).catch(() => []);
+            return res || [];
         }
         if (kind === 'scene_hierarchy') {
-            const tree = await Editor.Message.request('scene', 'query-node-tree');
-            return tree || {};
+            const res = await this.tools.scene.execute('hierarchy', { maxDepth: 10, includeComponents: true });
+            return res?.data || res || {};
         }
         return { error: `Unknown resource kind: ${kind}` };
     }
@@ -274,16 +184,14 @@ export class EditorToolRuntime {
         args: any,
         headers?: McpRequestHeaders
     ): Promise<any> {
-        // Reuse active outer context for nested internal calls (e.g., BatchTools / PrefabTools)
-        // so outer request headers and finalizers are preserved.
         const activeCtx = getCurrentToolCallContext();
         if (activeCtx && activeCtx.lifecycleState === 'running' && headers === undefined) {
-            return await this.dispatchToolCallInternal(toolName, args);
+            return await this.dispatchInternal(toolName, args);
         }
 
         return await runWithMcpToolCallContext(headers, async () => {
             try {
-                return await this.dispatchToolCallInternal(toolName, args);
+                return await this.dispatchInternal(toolName, args);
             } finally {
                 try {
                     await completeMcpToolCallContext();
@@ -294,44 +202,26 @@ export class EditorToolRuntime {
         });
     }
 
-    private async dispatchToolCallInternal(toolName: string, args: any): Promise<any> {
-        if (this.intentDispatcher) {
-            const start = Date.now();
-            try {
-                const result = await this.intentDispatcher.execute(toolName, args);
-                if (this.settings.enableDebugLog) {
-                    console.log(`[EditorToolRuntime] Executed ${toolName} via IntentDispatcher in ${Date.now() - start}ms`);
-                }
-                return result;
-            } catch (err: any) {
-                console.error(`[EditorToolRuntime] Failed ${toolName} in ${Date.now() - start}ms:`, err);
-                throw err;
+    private async dispatchInternal(toolName: string, args: any): Promise<any> {
+        if (!this.intentDispatcher) {
+            throw new Error('IntentDispatcher not initialized');
+        }
+        const start = Date.now();
+        try {
+            const result = await this.intentDispatcher.execute(toolName, args);
+            if (this.settings.enableDebugLog) {
+                console.log(`[EditorToolRuntime:2x] Executed ${toolName} in ${Date.now() - start}ms`);
             }
+            return result;
+        } catch (err: any) {
+            console.error(`[EditorToolRuntime:2x] Failed ${toolName} in ${Date.now() - start}ms:`, err);
+            throw err;
         }
+    }
 
-        if (toolName === 'editor_batch_execute' || toolName === 'batch_execute') {
-            if (this.tools['batch']) {
-                return await this.tools['batch'].execute('execute', args);
-            }
-        }
-        if (toolName === 'animgraph_manage' && this.tools['animgraph']) {
-            return await this.tools['animgraph'].execute('manage', args);
-        }
-        if ((toolName === 'editor_compile_status' || toolName === 'compile_status') && this.tools['debug']) {
-            return await this.tools['debug'].execute('compile_status', args);
-        }
-        if (toolName === 'spine_setup' && this.tools['component']) {
-            return await this.tools['component'].execute('spine_setup', args);
-        }
-
-        const parts = toolName.split('_');
-        const category = parts[0];
-        const toolMethodName = parts.slice(1).join('_');
-
-        if (this.tools[category]) {
-            return await this.tools[category].execute(toolMethodName, args);
-        }
-
-        throw new Error(`Tool ${toolName} not found`);
+    public dispose(): void {
+        try {
+            this.tools?.browser?.killSidecar?.();
+        } catch {}
     }
 }

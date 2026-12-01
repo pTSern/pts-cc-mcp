@@ -5,7 +5,7 @@ function resolvePackageName(): string {
     const candidatePaths = [
         path.join(__dirname, '../package.json'),
         path.join(__dirname, '../../package.json'),
-        path.join(__dirname, '../../../package.json'),
+        path.join(__dirname, '../../../package.json')
     ];
     for (const p of candidatePaths) {
         try {
@@ -20,3 +20,4 @@ function resolvePackageName(): string {
 
 export const EXTENSION_NAME = resolvePackageName();
 export const SCENE_SCRIPT_TARGET = EXTENSION_NAME;
+export const ENGINE_FAMILY = '2x' as const;

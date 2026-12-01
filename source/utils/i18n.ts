@@ -5,31 +5,30 @@ let zhDict: Record<string, string> = {};
 let viDict: Record<string, string> = {};
 
 try {
-    // Relative to dist/utils or source/utils
     enDict = require('../../i18n/en');
     zhDict = require('../../i18n/zh');
     viDict = require('../../i18n/vi');
-} catch (e) {
+} catch {
     try {
         const rootPath = path.resolve(__dirname, '../../i18n');
         enDict = require(path.join(rootPath, 'en'));
         zhDict = require(path.join(rootPath, 'zh'));
         viDict = require(path.join(rootPath, 'vi'));
     } catch (e2) {
-        console.warn('[pTS-MCP] Failed to load local i18n dictionaries:', e2);
+        console.warn('[pTS-MCP:2x] Failed to load local i18n dictionaries:', e2);
     }
 }
 
-/**
- * Translate key with fallback to local English dictionary and parameter interpolation.
- * Supports {0}, {1} or {key} replacement.
- */
 export function t(key: string, args?: any[] | Record<string, any>): string {
     let text = '';
-    if (typeof Editor !== 'undefined' && (Editor as any).I18n && typeof (Editor as any).I18n.t === 'function') {
-        const res = (Editor as any).I18n.t(`pts-cc-mcp.${key}`);
-        if (res && res !== `pts-cc-mcp.${key}`) {
-            text = res;
+    if (typeof Editor !== 'undefined') {
+        const tFn = Editor.T || (Editor.I18n && Editor.I18n.t);
+        if (typeof tFn === 'function') {
+            const fullKey = `pts-cc-mcp.${key}`;
+            const res = tFn.call(Editor.I18n || Editor, fullKey);
+            if (res && res !== fullKey) {
+                text = res;
+            }
         }
     }
     if (!text) {

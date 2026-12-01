@@ -4,302 +4,195 @@ import { MCPServer } from './mcp-server';
 import { readSettings, saveSettings } from './settings';
 import { MCPServerSettings } from './types';
 import { ToolManager } from './tools/tool-manager';
+import { BroadcastTools } from './tools/broadcast-tools';
 import { EXTENSION_NAME } from './constants';
-import { t } from './utils/i18n';
+import { getProjectRootPath } from './utils/ipc-bridge';
 import { generateAgentsDocContent } from './utils/agents-doc-generator';
+import { t } from './utils/i18n';
 
 let mcpServer: MCPServer | null = null;
-let toolManager: ToolManager;
+let toolManager: ToolManager | null = null;
 
-/**
- * @en Registration method for the main process of Extension
- */
-export const methods: { [key: string]: (...any: any) => any } = {
-    /**
-     * @en Open the MCP server panel
-     */
-    openPanel() {
-        Editor.Panel.open(EXTENSION_NAME);
-    },
-    openToolManager() {
-        Editor.Panel.open(EXTENSION_NAME);
-    },
-
-    /**
-     * @en Start the MCP server
-     */
-    async startServer() {
-        if (mcpServer) {
-            // Ensure latest tool configuration is used
-            const enabledTools = toolManager.getEnabledTools();
-            mcpServer.updateEnabledTools(enabledTools);
-            await mcpServer.start();
-        } else {
-            console.warn(t('mcp_server_not_init'));
-        }
-    },
-
-    /**
-     * @en Stop the MCP server (disconnects this editor from the shared Hub without killing other editors)
-     */
-    async stopServer() {
-        if (mcpServer) {
-            mcpServer.stop();
-        } else {
-            console.warn(t('mcp_server_not_init'));
-        }
-    },
-
-    /**
-     * @en Restart the shared detached Hub daemon (all open editors auto-reconnect)
-     */
-    async restartHub() {
-        if (mcpServer) {
-            await mcpServer.restartHub();
-            return { success: true, status: mcpServer.getStatus() };
-        }
-        return { success: false, error: t('mcp_server_not_init') };
-    },
-
-    /**
-     * @en Return live connected editor roster from Hub
-     */
-    getHubRoster() {
-        return mcpServer ? mcpServer.getRoster() : [];
-    },
-
-    /**
-     * @en Get server status
-     */
-    getServerStatus() {
-        const status = mcpServer ? mcpServer.getStatus() : { running: false, port: 0 };
-        const settings = mcpServer ? mcpServer.getSettings() : readSettings();
-        return {
-            ...status,
-            settings: settings
-        };
-    },
-
-    /**
-     * @en Update server settings
-     */
-    updateSettings(settings: MCPServerSettings) {
-        const merged: MCPServerSettings = {
-            ...readSettings(),
-            ...settings,
-            enableDebugLog: (settings as any).enableDebugLog ?? (settings as any).debugLog ?? false
-        };
-        saveSettings(merged);
-        if (mcpServer) {
-            mcpServer.updateSettings(merged);
-        } else {
-            mcpServer = new MCPServer(merged);
-        }
-        return { success: true, settings: merged };
-    },
-
-    /**
-     * @en Get tools list
-     */
-    getToolsList() {
-        return mcpServer ? mcpServer.getAvailableTools() : [];
-    },
-
-    /**
-     * @en Execute tool for testing directly from the panel
-     */
-    async executeTool(toolName: string, args: any, category?: string) {
-        if (!mcpServer) {
-            throw new Error(t('mcp_server_not_init'));
-        }
-        try {
-            return await mcpServer.executeToolCall(toolName, args);
-        } catch (err: any) {
-            if (category && !toolName.startsWith(category + '_')) {
-                return await mcpServer.executeToolCall(`${category}_${toolName}`, args);
-            }
-            throw err;
-        }
-    },
-
-    /**
-     * @en Get server settings
-     */
-    async getServerSettings() {
-        return mcpServer ? mcpServer.getSettings() : readSettings();
-    },
-
-    // Tool manager methods
-    async getToolManagerState() {
-        return toolManager.getToolManagerState();
-    },
-
-    async createToolConfiguration(name: string, description?: string) {
-        try {
-            const config = toolManager.createConfiguration(name, description);
-            return { success: true, id: config.id, config };
-        } catch (error: any) {
-            throw new Error(t('create_config_failed', [error.message]));
-        }
-    },
-
-    async updateToolConfiguration(configId: string, updates: any) {
-        try {
-            return toolManager.updateConfiguration(configId, updates);
-        } catch (error: any) {
-            throw new Error(t('update_config_failed', [error.message]));
-        }
-    },
-
-    async deleteToolConfiguration(configId: string) {
-        try {
-            toolManager.deleteConfiguration(configId);
-            return { success: true };
-        } catch (error: any) {
-            throw new Error(t('delete_config_with_reason', [error.message]));
-        }
-    },
-
-    async setCurrentToolConfiguration(configId: string) {
-        try {
-            toolManager.setCurrentConfiguration(configId);
-            return { success: true };
-        } catch (error: any) {
-            throw new Error(t('set_current_config_failed', [error.message]));
-        }
-    },
-
-    async updateToolStatus(category: string, toolName: string, enabled: boolean) {
-        try {
-            const currentConfig = toolManager.getCurrentConfiguration();
-            if (!currentConfig) {
-                throw new Error(t('no_current_config'));
-            }
-            
-            toolManager.updateToolStatus(currentConfig.id, category, toolName, enabled);
-            
-            // Update MCP server tool list
-            if (mcpServer) {
-                const enabledTools = toolManager.getEnabledTools();
-                mcpServer.updateEnabledTools(enabledTools);
-            }
-            
-            return { success: true };
-        } catch (error: any) {
-            throw new Error(t('update_tool_status_failed', [error.message]));
-        }
-    },
-
-    async updateToolStatusBatch(updates: any[]) {
-        try {
-            console.log(`[Main] updateToolStatusBatch called with updates count:`, updates ? updates.length : 0);
-            
-            const currentConfig = toolManager.getCurrentConfiguration();
-            if (!currentConfig) {
-                throw new Error(t('no_current_config'));
-            }
-            
-            toolManager.updateToolStatusBatch(currentConfig.id, updates);
-            
-            // Update MCP server tool list
-            if (mcpServer) {
-                const enabledTools = toolManager.getEnabledTools();
-                mcpServer.updateEnabledTools(enabledTools);
-            }
-            
-            return { success: true };
-        } catch (error: any) {
-            throw new Error(t('batch_update_tool_status_failed', [error.message]));
-        }
-    },
-
-    async exportToolConfiguration(configId: string) {
-        try {
-            return { configJson: toolManager.exportConfiguration(configId) };
-        } catch (error: any) {
-            throw new Error(t('export_config_failed', [error.message]));
-        }
-    },
-
-    async importToolConfiguration(configJson: string) {
-        try {
-            return toolManager.importConfiguration(configJson);
-        } catch (error: any) {
-            throw new Error(t('import_config_failed', [error.message]));
-        }
-    },
-
-    async getEnabledTools() {
-        return toolManager.getEnabledTools();
-    }
-};
-
-async function checkAgentsDocBootstrap(): Promise<void> {
-    try {
-        if (typeof Editor === 'undefined' || !Editor.Project || !Editor.Project.path) {
-            return;
-        }
-        const projectRoot = Editor.Project.path;
-        const agentsFilePath = path.join(projectRoot, 'AGENTS.md');
-        if (!fs.existsSync(agentsFilePath)) {
-            console.log('[pTS MCP] No AGENTS.md detected in project root, prompting user...');
-            if (Editor.Dialog && typeof Editor.Dialog.info === 'function') {
-                const res = await Editor.Dialog.info(
-                    'No AGENTS.md detected in project root.\n\nWould you like to generate AGENTS.md now? This file provides complete MCP tool specifications and operational rules so AI agents (Cursor, Claude, Gemini, Antigravity) automatically recognize and interact with this Cocos Creator project.',
-                    {
-                        title: 'pTS Cocos MCP Server - AI Agent Setup',
-                        buttons: ['Create AGENTS.md', 'Cancel'],
-                        default: 0,
-                        cancel: 1
-                    }
-                );
-                if (res && res.response === 0) {
-                    fs.writeFileSync(agentsFilePath, generateAgentsDocContent(), 'utf8');
-                    console.log('[pTS MCP] ✅ Generated AGENTS.md at project root:', agentsFilePath);
-                }
-            }
-        }
-    } catch (e) {
-        console.warn('[pTS MCP] AGENTS.md bootstrap check skipped:', e);
+function replyOk(event: any, data?: any): void {
+    if (event && typeof event.reply === 'function') {
+        event.reply(null, data);
     }
 }
 
-/**
- * @en Method Triggered on Extension Startup
- */
-export function load() {
-    console.log('Cocos MCP Server extension loaded');
-    
-    // Check and prompt for AGENTS.md in project root
-    checkAgentsDocBootstrap().catch(err => {
-        console.warn('[pTS MCP] Bootstrap check failed:', err);
-    });
+function replyErr(event: any, err: any): void {
+    const error = err instanceof Error ? err : new Error(String(err?.message || err));
+    if (event && typeof event.reply === 'function') {
+        event.reply(error);
+    }
+}
 
-    // Initialize tool manager
+function recordBroadcast(channel: string, data?: any): void {
+    const bt = BroadcastTools.getInstance();
+    if (bt) bt.recordEvent(channel, data);
+}
+
+function checkAgentsDocBootstrap(): void {
+    try {
+        const projectRoot = getProjectRootPath();
+        const agentsFilePath = path.join(projectRoot, 'AGENTS.md');
+        if (!fs.existsSync(agentsFilePath) && typeof Editor !== 'undefined' && Editor.Dialog?.messageBox) {
+            const btn = Editor.Dialog.messageBox({
+                type: 'info',
+                buttons: ['Create AGENTS.md', 'Cancel'],
+                defaultId: 0,
+                cancelId: 1,
+                title: 'pTS Cocos 2.4 MCP - AI Agent Setup',
+                message: 'No AGENTS.md detected in project root.\n\nGenerate AGENTS.md with Creator 2.4.x MCP tool instructions & multi-project Hub routing?'
+            });
+            if (btn === 0) {
+                fs.writeFileSync(agentsFilePath, generateAgentsDocContent(), 'utf8');
+                Editor.log('[pts-cc-mcp] Generated AGENTS.md at:', agentsFilePath);
+            }
+        }
+    } catch (e) {
+        console.warn('[pts-cc-mcp] AGENTS.md bootstrap check skipped:', e);
+    }
+}
+
+const messages: Record<string, (event: any, ...args: any[]) => void> = {
+    'open-panel'() {
+        Editor.Panel.open(EXTENSION_NAME);
+    },
+
+    'start-server'(event: any) {
+        if (!mcpServer) return replyErr(event, t('mcp_server_not_init'));
+        if (toolManager) {
+            mcpServer.updateEnabledTools(toolManager.getEnabledTools());
+        }
+        mcpServer.start()
+            .then(() => replyOk(event, { success: true, status: mcpServer?.getStatus() }))
+            .catch((err) => replyErr(event, err));
+    },
+
+    'stop-server'(event: any) {
+        if (!mcpServer) return replyErr(event, t('mcp_server_not_init'));
+        mcpServer.stop();
+        replyOk(event, { success: true });
+    },
+
+    'restart-hub'(event: any) {
+        if (!mcpServer) return replyErr(event, t('mcp_server_not_init'));
+        mcpServer.restartHub()
+            .then(() => replyOk(event, { success: true, status: mcpServer?.getStatus() }))
+            .catch((err) => replyErr(event, err));
+    },
+
+    'get-hub-roster'(event: any) {
+        replyOk(event, mcpServer ? mcpServer.getRoster() : []);
+    },
+
+    'get-server-status'(event: any) {
+        const status = mcpServer ? mcpServer.getStatus() : { running: false, port: 3122 };
+        const settings = mcpServer ? mcpServer.getSettings() : readSettings();
+        replyOk(event, { ...status, settings });
+    },
+
+    'update-settings'(event: any, rawSettings: Partial<MCPServerSettings>) {
+        try {
+            const merged: MCPServerSettings = {
+                ...readSettings(),
+                ...(rawSettings || {}),
+                enableDebugLog: (rawSettings as any)?.enableDebugLog ?? (rawSettings as any)?.debugLog ?? readSettings().enableDebugLog
+            };
+            saveSettings(merged);
+            if (mcpServer) mcpServer.updateSettings(merged);
+            else mcpServer = new MCPServer(merged);
+            replyOk(event, { success: true, settings: merged });
+        } catch (err) {
+            replyErr(event, err);
+        }
+    },
+
+    'getToolsList'(event: any) {
+        replyOk(event, mcpServer ? mcpServer.getAvailableTools() : []);
+    },
+
+    'executeTool'(event: any, toolName: string, args: any) {
+        if (!mcpServer) return replyErr(event, t('mcp_server_not_init'));
+        mcpServer.executeToolCall(toolName, args)
+            .then((res) => replyOk(event, res))
+            .catch((err) => replyErr(event, err));
+    },
+
+    'get-server-settings'(event: any) {
+        replyOk(event, mcpServer ? mcpServer.getSettings() : readSettings());
+    },
+
+    'getToolManagerState'(event: any) {
+        if (!toolManager) return replyErr(event, 'ToolManager not initialized');
+        replyOk(event, toolManager.getToolManagerState());
+    },
+
+    'updateToolStatus'(event: any, category: string, toolName: string, enabled: boolean) {
+        try {
+            if (!toolManager) throw new Error('ToolManager not initialized');
+            const cur = toolManager.getCurrentConfiguration();
+            if (!cur) throw new Error(t('no_current_config'));
+            toolManager.updateToolStatus(cur.id, category, toolName, enabled);
+            if (mcpServer) mcpServer.updateEnabledTools(toolManager.getEnabledTools());
+            replyOk(event, { success: true });
+        } catch (err) {
+            replyErr(event, err);
+        }
+    },
+
+    'updateToolStatusBatch'(event: any, updates: any[]) {
+        try {
+            if (!toolManager) throw new Error('ToolManager not initialized');
+            const cur = toolManager.getCurrentConfiguration();
+            if (!cur) throw new Error(t('no_current_config'));
+            toolManager.updateToolStatusBatch(cur.id, updates);
+            if (mcpServer) mcpServer.updateEnabledTools(toolManager.getEnabledTools());
+            replyOk(event, { success: true });
+        } catch (err) {
+            replyErr(event, err);
+        }
+    },
+
+    'getEnabledTools'(event: any) {
+        replyOk(event, toolManager ? toolManager.getEnabledTools() : []);
+    },
+
+    // Capture live Creator 2.4 broadcasts for BroadcastTools
+    'scene:saved'(_event: any, ...args: any[]) { recordBroadcast('scene:saved', args); },
+    'asset-db:assets-created'(_event: any, ...args: any[]) { recordBroadcast('asset-db:assets-created', args); },
+    'asset-db:assets-deleted'(_event: any, ...args: any[]) { recordBroadcast('asset-db:assets-deleted', args); },
+    'asset-db:assets-moved'(_event: any, ...args: any[]) { recordBroadcast('asset-db:assets-moved', args); },
+    'compiler:state-changed'(_event: any, ...args: any[]) { recordBroadcast('compiler:state-changed', args); },
+    'builder:state-changed'(_event: any, ...args: any[]) { recordBroadcast('builder:state-changed', args); },
+    'selection:selected'(_event: any, ...args: any[]) { recordBroadcast('selection:selected', args); }
+};
+
+function load(): void {
+    console.log('[pts-cc-mcp:2x] Loading Creator 2.4.x MCP package...');
+    setTimeout(() => checkAgentsDocBootstrap(), 1500);
+
     toolManager = new ToolManager();
-    
-    // Read settings
     const settings = readSettings();
     mcpServer = new MCPServer(settings);
-    
-    // Initialize MCP server tools list
-    const enabledTools = toolManager.getEnabledTools();
-    mcpServer.updateEnabledTools(enabledTools);
-    
-    // If autoStart is enabled, start server
+    mcpServer.updateEnabledTools(toolManager.getEnabledTools());
+
     if (settings.autoStart) {
-        mcpServer.start().catch(err => {
-            console.error('Failed to auto-start MCP server:', err);
+        mcpServer.start().catch((err) => {
+            console.error('[pts-cc-mcp:2x] Auto-connect to 2x Hub failed:', err?.message || err);
         });
     }
 }
 
-/**
- * @en Method triggered when uninstalling the extension
- */
-export function unload() {
+function unload(): void {
     if (mcpServer) {
         mcpServer.stop();
         mcpServer = null;
     }
 }
+
+export = {
+    load,
+    unload,
+    messages
+};

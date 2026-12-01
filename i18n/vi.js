@@ -3,13 +3,13 @@
 module.exports = {
     // Brand & General
     "extension_name": "pTS MCP Server",
-    "description": "Máy chủ MCP AI cho Cocos Creator 3.8",
+    "description": "Máy chủ MCP AI cho Cocos Creator 2.4.x",
     "panel_title": "pTS MCP",
     "open_panel": "Mở Bảng điều khiển",
     "brand_name": "pTS MCP",
-    "brand_tag": "STUDIO ENGINE BRIDGE",
-    "brand_slogan": "Cầu nối Engine Cocos Creator 3.8.8",
-    "version_label": "v1.9.0",
+    "brand_tag": "2.4.x HUB BRIDGE",
+    "brand_slogan": "Cầu nối Hub Đa Dự án Cocos Creator 2.4.x",
+    "version_label": "v2.0.0",
     "language": "Ngôn ngữ",
 
     // Tabs
@@ -24,7 +24,7 @@ module.exports = {
     "connect_hub": "Kết nối Hub",
     "disconnect_hub": "Ngắt kết nối",
     "restart_hub": "Khởi động lại Hub",
-    "hub_connected": "Đã kết nối 3x Hub",
+    "hub_connected": "Đã kết nối 2x Hub",
     "hub_disconnected": "Đã ngắt kết nối",
     "connected_editors": "Editor Đang kết nối",
     "project_id": "ID Dự án",

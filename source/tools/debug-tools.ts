@@ -1,699 +1,90 @@
-import { ToolDefinition, ToolResponse, ToolExecutor, ConsoleMessage } from '../types';
 import * as fs from 'fs';
-import * as path from 'path';
-import { BrowserTestingDriver } from './browser-driver';
-
-declare const Editor: any;
+import { ToolDefinition, ToolExecutor, ToolResponse } from '../types';
+import { sendToMain } from '../utils/ipc-bridge';
 
 export class DebugTools implements ToolExecutor {
-    private consoleMessages: ConsoleMessage[] = [];
-    private maxMessages: number = 1000;
-
-    constructor() {
-        this.setupConsoleCapture();
-    }
-
-    private setupConsoleCapture(): void {
-        // Console capture setup - implementation depends on Editor API availability
-        console.log('Console capture setup initialized');
-    }
-
-    public addConsoleMessage(message: ConsoleMessage): void {
-        this.consoleMessages.push({
-            timestamp: new Date().toISOString(),
-            ...message
-        });
-        if (this.consoleMessages.length > this.maxMessages) {
-            this.consoleMessages.shift();
-        }
-    }
-
     getTools(): ToolDefinition[] {
         return [
-            {
-                name: 'debug_console',
-                description: 'CONSOLE MANAGEMENT: Get console logs or clear console. Use this for monitoring editor output and debugging messages.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['get_logs', 'clear'],
-                            description: 'Action: "get_logs" = retrieve recent console messages | "clear" = clear console history'
-                        },
-                        limit: {
-                            type: 'number',
-                            description: 'Number of recent logs to retrieve (get_logs action only)',
-                            default: 100,
-                            minimum: 1,
-                            maximum: 1000
-                        },
-                        filter: {
-                            type: 'string',
-                            description: 'Filter logs by type (get_logs action only)',
-                            enum: ['all', 'log', 'warn', 'error', 'info'],
-                            default: 'all'
-                        }
-                    }
-                }
-            },
-            {
-                name: 'debug_logs',
-                description: 'PROJECT LOG ANALYSIS: Read, search, and analyze project log files. Use this for troubleshooting errors and monitoring system activity.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['read', 'search', 'info'],
-                            description: 'Action: "read" = get recent log entries (default) | "search" = find specific patterns/errors | "info" = get log file information',
-                            default: 'read'
-                        },
-                        // For read action
-                        lines: {
-                            type: 'number',
-                            description: 'Number of recent lines to read (read action only)',
-                            default: 100,
-                            minimum: 1,
-                            maximum: 10000
-                        },
-                        filterKeyword: {
-                            type: 'string',
-                            description: 'Filter logs containing specific keyword (read action only)'
-                        },
-                        logLevel: {
-                            type: 'string',
-                            description: 'Filter by log level (read action only)',
-                            enum: ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE', 'ALL'],
-                            default: 'ALL'
-                        },
-                        // For search action
-                        pattern: {
-                            type: 'string',
-                            description: 'Search pattern - supports regex (search action only)'
-                        },
-                        maxResults: {
-                            type: 'number',
-                            description: 'Maximum number of search results (search action only)',
-                            default: 20,
-                            minimum: 1,
-                            maximum: 100
-                        },
-                        contextLines: {
-                            type: 'number',
-                            description: 'Context lines around each match (search action only)',
-                            default: 2,
-                            minimum: 0,
-                            maximum: 10
-                        }
-                    }
-                }
-            },
-            {
-                name: 'debug_system',
-                description: 'SYSTEM INFORMATION: Get editor version, project details, memory usage, compile status, and performance stats. Use this for environment debugging and system monitoring.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        action: {
-                            type: 'string',
-                            enum: ['editor_info', 'performance', 'compile_status'],
-                            description: 'Action: "editor_info" = get editor and project information (default) | "performance" = get performance statistics | "compile_status" = check script compilation state',
-                            default: 'editor_info'
-                        },
-                        wait: {
-                            type: 'boolean',
-                            description: 'Whether to wait for compilation to finish (compile_status action only)',
-                            default: false
-                        },
-                        timeoutMs: {
-                            type: 'number',
-                            description: 'Max timeout in milliseconds (compile_status action only)',
-                            default: 10000
-                        }
-                    }
-                }
-            },
-            {
-                name: 'compile_status',
-                description: 'SCRIPT COMPILATION WATCHER: Check if Cocos Creator TS/JS compiler is active or query loaded class status. Supports awaiting compilation completion to prevent race conditions after modifying scripts.',
-                inputSchema: {
-                    type: 'object',
-                    properties: {
-                        wait: {
-                            type: 'boolean',
-                            description: 'If true, awaits compilation completion up to timeoutMs (default: false)',
-                            default: false
-                        },
-                        timeoutMs: {
-                            type: 'number',
-                            description: 'Max timeout to wait in milliseconds (default: 10000)',
-                            default: 10000
-                        }
-                    }
-                }
-            }
-            // NOTE: Node tree functionality moved to node-tools.ts as it's more appropriate there
+            { name: 'manage', description: 'Console logs, compiler diagnostics & system info for Creator 2.4.x', inputSchema: { type: 'object', properties: {} } }
         ];
     }
 
     async execute(toolName: string, args: any): Promise<ToolResponse> {
-        switch (toolName) {
-            case 'debug_console':
-                return await this.handleDebugConsole(args);
-            case 'debug_logs':
-                return await this.handleDebugLogs(args);
-            case 'debug_system':
-                return await this.handleDebugSystem(args);
-            case 'compile_status':
-            case 'editor_compile_status':
-                return await this.getCompileStatus(args);
-            case 'debug_profiler_snapshot':
-            case 'profiler_snapshot':
-                return await this.getProfilerSnapshot(args);
-            default:
-                throw new Error(`Unknown tool: ${toolName}`);
-        }
-    }
-
-    // New integrated handlers
-    private async handleDebugConsole(args: any): Promise<ToolResponse> {
-        const action = args?.action || 'get_logs';
-        
-        switch (action) {
-            case 'get_logs':
-                return await this.getConsoleLogs(args?.limit, args?.filter);
-            case 'clear':
-                return await this.clearConsole();
-            default:
-                return {
-                    success: false,
-                    error: `Unknown debug console action: "${action}". Valid actions: ["get_logs", "clear"]`
-                };
-        }
-    }
-
-    private async handleDebugLogs(args: any): Promise<ToolResponse> {
-        const action = args?.action || 'read';
-        
-        switch (action) {
-            case 'read':
-                return await this.getProjectLogs(args?.lines, args?.filterKeyword, args?.logLevel);
-            case 'search':
-                return await this.searchProjectLogs(args?.pattern, args?.maxResults, args?.contextLines);
-            case 'info':
-                return await this.getLogFileInfo();
-            default:
-                return {
-                    success: false,
-                    error: `Unknown debug logs action: "${action}". Valid actions: ["read", "search", "info"]`
-                };
-        }
-    }
-
-    private async handleDebugSystem(args: any): Promise<ToolResponse> {
-        const action = args?.action || 'editor_info';
-        
-        switch (action) {
-            case 'editor_info':
-                return await this.getEditorInfo();
-            case 'performance':
-                return await this.getPerformanceStats();
-            case 'compile_status':
-                return await this.getCompileStatus(args);
-            default:
-                return {
-                    success: false,
-                    error: `Unknown debug system action: "${action}". Valid actions: ["editor_info", "performance", "compile_status"]`
-                };
-        }
-    }
-
-    public async getCompileStatus(args: any): Promise<ToolResponse> {
-        const wait = args?.wait === true;
-        const timeoutMs = typeof args?.timeoutMs === 'number' ? args.timeoutMs : 10000;
-        const startTime = Date.now();
-
+        const action = String(args?.action || toolName || 'get_logs').toLowerCase();
         try {
-            let lastClassCount = 0;
-            let ready = false;
+            switch (action) {
+                case 'get_logs':
+                case 'search_logs': {
+                    // Creator 2.4 maintains the full console buffer via editor:console-query
+                    const logs: any[] = await sendToMain('editor:console-query').catch(() => []);
+                    const limit = typeof args?.limit === 'number' ? args.limit : 100;
+                    const levelFilter = args?.level ? String(args.level).toLowerCase() : '';
+                    const query = args?.query || args?.pattern ? String(args.query || args.pattern).toLowerCase() : '';
 
-            while (Date.now() - startTime <= timeoutMs) {
-                try {
-                    if (typeof Editor !== 'undefined' && Editor.Message) {
-                        const classes = await Editor.Message.request('scene', 'query-classes');
-                        if (Array.isArray(classes)) {
-                            lastClassCount = classes.length;
-                            ready = true;
-                            if (!wait) break;
-                            await new Promise(r => setTimeout(r, 500));
-                            break;
+                    let filtered = Array.isArray(logs) ? logs : [];
+                    if (levelFilter) filtered = filtered.filter(l => String(l.type || '').toLowerCase() === levelFilter);
+                    if (query) filtered = filtered.filter(l => String(l.message || '').toLowerCase().includes(query));
+                    return {
+                        success: true,
+                        data: {
+                            total: filtered.length,
+                            logs: filtered.slice(-limit)
                         }
-                    } else {
-                        ready = true;
-                        break;
+                    };
+                }
+                case 'clear_logs': {
+                    if (typeof Editor?.clearLog === 'function') Editor.clearLog();
+                    else Editor?.Ipc?.sendToMain('console:clear');
+                    return { success: true, message: 'Console cleared' };
+                }
+                case 'read_log_file': {
+                    const logPath = Editor?.logfile || '';
+                    if (!logPath || !fs.existsSync(logPath)) {
+                        return { success: false, error: 'Editor.logfile not found' };
                     }
-                } catch {
-                    ready = false;
+                    const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+                    const tail = typeof args?.lines === 'number' ? args.lines : 200;
+                    return { success: true, data: { logPath, content: lines.slice(-tail).join('\n') } };
                 }
-
-                if (!wait) break;
-                await new Promise(r => setTimeout(r, 500));
-            }
-
-            return {
-                success: true,
-                message: ready ? 'Scripts compiled and ready' : 'Compiler busy or timeout reached',
-                data: {
-                    ready,
-                    isCompiling: !ready,
-                    classCount: lastClassCount,
-                    durationMs: Date.now() - startTime
-                }
-            };
-        } catch (err: any) {
-            return {
-                success: false,
-                error: `Failed to query compile status: ${err.message || err}`
-            };
-        }
-    }
-
-    public async getProfilerSnapshot(args: {
-        samples?: number;
-        detectStall?: boolean;
-    } = {}): Promise<ToolResponse> {
-        try {
-            const driver = BrowserTestingDriver.getInstance();
-            const status = await driver.getStatus();
-
-            if (!status.running) {
-                if (typeof Editor !== 'undefined' && Editor.Message) {
-                    try {
-                        const editorInfo = await Editor.Message.request('scene', 'query-system-info');
-                        if (editorInfo) {
-                            return {
-                                success: true,
-                                message: 'Browser testing driver offline; captured Editor scene system stats',
-                                data: {
-                                    browserRunning: false,
-                                    editorInfo
-                                }
-                            };
+                case 'system_info': {
+                    return {
+                        success: true,
+                        data: {
+                            platform: process.platform,
+                            arch: process.arch,
+                            nodeVersion: process.versions.node,
+                            electronVersion: process.versions.electron || '',
+                            editorVersions: Editor?.versions || {}
                         }
-                    } catch {}
+                    };
                 }
-
-                return {
-                    success: false,
-                    error: 'Game preview browser is not currently running. Use browser_manage(action="launch") to start the preview browser first, or launch Cocos preview at http://127.0.0.1:7456.',
-                    instruction: 'Call browser_manage with action: "launch" before querying profiler snapshot.'
-                };
+                case 'compile_status': {
+                    const compiler = Editor?.ProjectCompiler;
+                    const errors = compiler && compiler.errorScripts ? compiler.errorScripts : {};
+                    return {
+                        success: true,
+                        data: {
+                            compiling: Boolean(compiler?.compiling),
+                            errorCount: Object.keys(errors).length,
+                            errorScripts: errors
+                        }
+                    };
+                }
+                case 'profiler_snapshot': {
+                    return {
+                        success: true,
+                        data: {
+                            memoryUsage: process.memoryUsage(),
+                            uptimeSec: process.uptime(),
+                            previewPort: Editor?.PreviewServer?.previewPort ?? 7456
+                        }
+                    };
+                }
+                default:
+                    return { success: false, error: `Unknown debug_manage action: ${action}` };
             }
-
-            const numSamples = Math.max(1, Math.min(10, args?.samples || 1));
-            const samplesData: any[] = [];
-
-            const evalScript = `(() => {
-                const profiler = window.cc?.profiler;
-                const director = window.cc?.director;
-                if (profiler && typeof profiler.isShowingStats === 'function' && !profiler.isShowingStats()) {
-                    try { profiler.showStats(); } catch {}
-                }
-                const stats = profiler?._stats || {};
-                const dt = director?.getDeltaTime ? director.getDeltaTime() : 0.0166;
-                const rawFps = stats.fps?.counter?.value;
-                const fps = (typeof rawFps === 'number' && rawFps >= 5) ? rawFps : (dt > 0 ? Math.round(1 / dt) : 60);
-                const frameTimeMs = stats.frame?.counter?.value ?? (dt > 0 ? dt * 1000 : 16.6);
-                const drawTimeMs = stats.render?.counter?.value ?? stats.logic?.counter?.value ?? 2.0;
-                const physicsTimeMs = stats.physics?.counter?.value ?? 0;
-                const drawCalls = stats.draws?.counter?.value ?? 0;
-                const triangles = stats.tricount?.counter?.value ?? 0;
-                const textureMemory = stats.textureMemory?.counter?.value ?? 0;
-                const bufferMemory = stats.bufferMemory?.counter?.value ?? 0;
-                const heapUsedMb = window.performance?.memory?.usedJSHeapSize
-                    ? Math.round((window.performance.memory.usedJSHeapSize / (1024 * 1024)) * 10) / 10
-                    : 0;
-                
-                let activePhysicsBodies = 0;
-                let activePhysicsContacts = 0;
-                try {
-                    const physicsSystem = window.cc?.PhysicsSystem2D?.instance;
-                    if (physicsSystem?.physicsWorld?.impl?.GetBodyCount) {
-                        activePhysicsBodies = physicsSystem.physicsWorld.impl.GetBodyCount();
-                    } else if (physicsSystem?.physicsWorld?.bodies) {
-                        activePhysicsBodies = physicsSystem.physicsWorld.bodies.length;
-                    }
-                    if (physicsSystem?.physicsWorld?.impl?.GetContactCount) {
-                        activePhysicsContacts = physicsSystem.physicsWorld.impl.GetContactCount();
-                    }
-                } catch {}
-
-                return {
-                    fps: Math.round(fps * 10) / 10,
-                    frameTimeMs: Math.round(frameTimeMs * 10) / 10,
-                    drawTimeMs: Math.round(drawTimeMs * 10) / 10,
-                    physicsTimeMs: Math.round(physicsTimeMs * 10) / 10,
-                    drawCalls: typeof drawCalls === 'number' ? drawCalls : 0,
-                    triangles: typeof triangles === 'number' ? triangles : 0,
-                    textureMemory,
-                    bufferMemory,
-                    heapUsedMb,
-                    activePhysicsBodies,
-                    activePhysicsContacts,
-                    isHanging: frameTimeMs > 100 || drawTimeMs > 100
-                };
-            })()`;
-
-            for (let i = 0; i < numSamples; i++) {
-                const res = await driver.evaluate(evalScript);
-                if (res && res.success && res.value) {
-                    samplesData.push(res.value);
-                }
-                if (i < numSamples - 1) {
-                    await new Promise(r => setTimeout(r, 100));
-                }
-            }
-
-            if (samplesData.length === 0) {
-                return {
-                    success: false,
-                    error: 'Failed to evaluate profiler stats in game browser context'
-                };
-            }
-
-            const avgFps = Math.round((samplesData.reduce((acc, s) => acc + (s.fps || 0), 0) / samplesData.length) * 10) / 10;
-            const avgFrameTime = Math.round((samplesData.reduce((acc, s) => acc + (s.frameTimeMs || 0), 0) / samplesData.length) * 10) / 10;
-            const avgDrawTime = Math.round((samplesData.reduce((acc, s) => acc + (s.drawTimeMs || 0), 0) / samplesData.length) * 10) / 10;
-            const avgPhysicsTime = Math.round((samplesData.reduce((acc, s) => acc + (s.physicsTimeMs || 0), 0) / samplesData.length) * 10) / 10;
-            const lastSample = samplesData[samplesData.length - 1];
-
-            const isHanging = args?.detectStall !== false && (avgFrameTime > 100 || avgDrawTime > 100);
-
-            return {
-                success: true,
-                message: `Captured profiler snapshot across ${samplesData.length} sample(s)`,
-                data: {
-                    fps: avgFps,
-                    frameTimeMs: avgFrameTime,
-                    drawTimeMs: avgDrawTime,
-                    physicsTimeMs: avgPhysicsTime,
-                    drawCalls: lastSample.drawCalls,
-                    triangles: lastSample.triangles,
-                    memory: {
-                        textureMemory: lastSample.textureMemory,
-                        bufferMemory: lastSample.bufferMemory,
-                        heapUsedMb: lastSample.heapUsedMb
-                    },
-                    physics: {
-                        activeBodies: lastSample.activePhysicsBodies,
-                        activeContacts: lastSample.activePhysicsContacts
-                    },
-                    isHanging,
-                    samplesCount: samplesData.length
-                }
-            };
-        } catch (error: any) {
-            return {
-                success: false,
-                error: `Profiler snapshot failed: ${error?.message || error}`
-            };
-        }
-    }
-
-    // Original implementation methods (preserved for backward compatibility)
-    private async getConsoleLogs(limit: number = 100, filter: string = 'all'): Promise<ToolResponse> {
-        let logs = this.consoleMessages;
-        
-        if (filter !== 'all') {
-            logs = logs.filter(log => log.type === filter);
-        }
-        
-        const recentLogs = logs.slice(-limit);
-        
-        return {
-            success: true,
-            message: `✅ Retrieved ${recentLogs.length} console logs`,
-            data: {
-                total: logs.length,
-                returned: recentLogs.length,
-                logs: recentLogs
-            }
-        };
-    }
-
-    private async clearConsole(): Promise<ToolResponse> {
-        this.consoleMessages = [];
-        
-        try {
-            Editor.Message.send('console', 'clear');
-            return {
-                success: true,
-                message: '✅ Console cleared successfully'
-            };
         } catch (err: any) {
-            return {
-                success: false,
-                error: `Failed to clear console: ${err.message}`
-            };
+            return { success: false, error: err?.message || String(err) };
         }
-    }
-
-    private async getEditorInfo(): Promise<ToolResponse> {
-        const info = {
-            editor: {
-                version: Editor.versions?.editor || 'Unknown',
-                cocosVersion: Editor.versions?.cocos || 'Unknown',
-                platform: process.platform,
-                arch: process.arch,
-                nodeVersion: process.version
-            },
-            project: {
-                name: Editor.Project.name,
-                path: Editor.Project.path,
-                uuid: Editor.Project.uuid
-            },
-            memory: process.memoryUsage(),
-            uptime: process.uptime()
-        };
-
-        return {
-            success: true,
-            message: '✅ Editor information retrieved',
-            data: info
-        };
-    }
-
-    private async getPerformanceStats(): Promise<ToolResponse> {
-        try {
-            const stats = await Editor.Message.request('scene', 'query-performance');
-            
-            return {
-                success: true,
-                message: '✅ Performance statistics retrieved',
-                data: {
-                    nodeCount: stats.nodeCount || 0,
-                    componentCount: stats.componentCount || 0,
-                    drawCalls: stats.drawCalls || 0,
-                    triangles: stats.triangles || 0,
-                    memory: stats.memory || {}
-                }
-            };
-        } catch {
-            return {
-                success: true,
-                message: '⚠️ Performance stats not available in edit mode',
-                data: {
-                    message: 'Performance statistics are only available during runtime/preview mode'
-                }
-            };
-        }
-    }
-
-    private async getProjectLogs(lines: number = 100, filterKeyword?: string, logLevel: string = 'ALL'): Promise<ToolResponse> {
-        try {
-            const logFilePath = this.findLogFilePath();
-            
-            if (!logFilePath) {
-                return {
-                    success: false,
-                    error: 'Project log file not found. Make sure the project is properly initialized.'
-                };
-            }
-
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const logLines = logContent.split('\n').filter(line => line.trim() !== '');
-            
-            const recentLines = logLines.slice(-lines);
-            let filteredLines = recentLines;
-            
-            if (logLevel !== 'ALL') {
-                filteredLines = filteredLines.filter(line => 
-                    line.includes(`[${logLevel}]`) || line.includes(logLevel.toLowerCase())
-                );
-            }
-            
-            if (filterKeyword) {
-                filteredLines = filteredLines.filter(line => 
-                    line.toLowerCase().includes(filterKeyword.toLowerCase())
-                );
-            }
-            
-            return {
-                success: true,
-                message: `✅ Retrieved ${filteredLines.length} log entries`,
-                data: {
-                    totalLines: logLines.length,
-                    requestedLines: lines,
-                    filteredLines: filteredLines.length,
-                    logLevel: logLevel,
-                    filterKeyword: filterKeyword || null,
-                    logs: filteredLines,
-                    logFilePath: logFilePath
-                }
-            };
-        } catch (error: any) {
-            return {
-                success: false,
-                error: `Failed to read project logs: ${error.message}`
-            };
-        }
-    }
-
-    private async getLogFileInfo(): Promise<ToolResponse> {
-        try {
-            const logFilePath = this.findLogFilePath();
-            
-            if (!logFilePath) {
-                return {
-                    success: false,
-                    error: 'Project log file not found. Make sure the project is properly initialized.'
-                };
-            }
-
-            const stats = fs.statSync(logFilePath);
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const lineCount = logContent.split('\n').filter(line => line.trim() !== '').length;
-            
-            return {
-                success: true,
-                message: '✅ Log file information retrieved',
-                data: {
-                    filePath: logFilePath,
-                    fileSize: stats.size,
-                    fileSizeFormatted: this.formatFileSize(stats.size),
-                    lastModified: stats.mtime.toISOString(),
-                    lineCount: lineCount,
-                    created: stats.birthtime.toISOString(),
-                    accessible: true
-                }
-            };
-        } catch (error: any) {
-            return {
-                success: false,
-                error: `Failed to get log file info: ${error.message}`
-            };
-        }
-    }
-
-    private async searchProjectLogs(pattern: string, maxResults: number = 20, contextLines: number = 2): Promise<ToolResponse> {
-        try {
-            const logFilePath = this.findLogFilePath();
-            
-            if (!logFilePath) {
-                return {
-                    success: false,
-                    error: 'Project log file not found. Make sure the project is properly initialized.'
-                };
-            }
-
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const logLines = logContent.split('\n');
-            
-            let regex: RegExp;
-            try {
-                regex = new RegExp(pattern, 'gi');
-            } catch {
-                regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-            }
-            
-            const matches: any[] = [];
-            let resultCount = 0;
-            
-            for (let i = 0; i < logLines.length && resultCount < maxResults; i++) {
-                const line = logLines[i];
-                if (regex.test(line)) {
-                    const contextStart = Math.max(0, i - contextLines);
-                    const contextEnd = Math.min(logLines.length - 1, i + contextLines);
-                    
-                    const contextLinesArray = [];
-                    for (let j = contextStart; j <= contextEnd; j++) {
-                        contextLinesArray.push({
-                            lineNumber: j + 1,
-                            content: logLines[j],
-                            isMatch: j === i
-                        });
-                    }
-                    
-                    matches.push({
-                        lineNumber: i + 1,
-                        matchedLine: line,
-                        context: contextLinesArray
-                    });
-                    
-                    resultCount++;
-                    regex.lastIndex = 0;
-                }
-            }
-            
-            return {
-                success: true,
-                message: `✅ Found ${matches.length} matches for pattern "${pattern}"`,
-                data: {
-                    pattern: pattern,
-                    totalMatches: matches.length,
-                    maxResults: maxResults,
-                    contextLines: contextLines,
-                    logFilePath: logFilePath,
-                    matches: matches
-                }
-            };
-        } catch (error: any) {
-            return {
-                success: false,
-                error: `Failed to search project logs: ${error.message}`
-            };
-        }
-    }
-
-    // Helper methods
-    private findLogFilePath(): string | null {
-        const possiblePaths = [
-            Editor.Project ? Editor.Project.path : null,
-            process.env.PROJECT_PATH || '', // Fallback for current project
-            process.cwd()
-        ].filter(p => p !== null);
-
-        for (const basePath of possiblePaths) {
-            const testPath = path.join(basePath as string, 'temp/logs/project.log');
-            if (fs.existsSync(testPath)) {
-                return testPath;
-            }
-        }
-        
-        return null;
-    }
-
-    private formatFileSize(bytes: number): string {
-        const units = ['B', 'KB', 'MB', 'GB'];
-        let size = bytes;
-        let unitIndex = 0;
-        
-        while (size >= 1024 && unitIndex < units.length - 1) {
-            size /= 1024;
-            unitIndex++;
-        }
-        
-        return `${size.toFixed(2)} ${units[unitIndex]}`;
     }
 }

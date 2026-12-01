@@ -3,13 +3,13 @@
 module.exports = {
     // Brand & General
     "extension_name": "pTS MCP Server",
-    "description": "AI MCP Server for Cocos Creator 3.8",
+    "description": "AI MCP Server for Cocos Creator 2.4.x",
     "panel_title": "pTS MCP",
     "open_panel": "Open Panel",
     "brand_name": "pTS MCP",
-    "brand_tag": "STUDIO ENGINE BRIDGE",
-    "brand_slogan": "Cocos Creator 3.8.8 Engine Bridge",
-    "version_label": "v1.5.4",
+    "brand_tag": "2.4.x HUB BRIDGE",
+    "brand_slogan": "Cocos Creator 2.4.x Multi-Project Hub",
+    "version_label": "v2.0.0",
     "language": "Language",
 
     // Tabs
@@ -24,7 +24,7 @@ module.exports = {
     "connect_hub": "Connect to Hub",
     "disconnect_hub": "Disconnect",
     "restart_hub": "Restart Hub",
-    "hub_connected": "Connected to 3x Hub",
+    "hub_connected": "Connected to 2x Hub",
     "hub_disconnected": "Disconnected",
     "connected_editors": "Connected Editors",
     "project_id": "Project ID",

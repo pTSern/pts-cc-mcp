@@ -1,9 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { MCPServerSettings } from './types';
+import { getProjectRootPath } from './utils/ipc-bridge';
 
 const DEFAULT_SETTINGS: MCPServerSettings = {
-    port: 3121,
+    port: 3122,
     projectId: '',
     autoStart: false,
     enableDebugLog: false,
@@ -13,7 +14,7 @@ const DEFAULT_SETTINGS: MCPServerSettings = {
 };
 
 function getSettingsPath(): string {
-    return path.join(Editor.Project.path, 'settings', 'mcp-server.json');
+    return path.join(getProjectRootPath(), 'settings', 'mcp-server.json');
 }
 
 function ensureSettingsDir(): void {
@@ -34,7 +35,7 @@ export function readSettings(): MCPServerSettings {
     } catch (e) {
         console.error('Failed to read settings:', e);
     }
-    return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS };
 }
 
 export function saveSettings(settings: MCPServerSettings): void {

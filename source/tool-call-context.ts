@@ -1,5 +1,4 @@
-import { AsyncLocalStorage } from 'async_hooks';
-import { randomUUID } from 'crypto';
+import { randomUuidV4 } from './utils/compat-uuid';
 
 export type McpToolCallLifecycleState = 'running' | 'completing' | 'completed';
 
@@ -20,14 +19,43 @@ interface MutableMcpToolCallContext {
     completionPromise?: Promise<void>;
 }
 
-const toolCallContextStorage = new AsyncLocalStorage<MutableMcpToolCallContext>();
-
-/** Returns the MCP tool-call context for the current asynchronous scope. */
-export function getCurrentToolCallContext(): Readonly<McpToolCallContext> | undefined {
-    return toolCallContextStorage.getStore()?.publicContext;
+interface ContextStorageLike<T> {
+    getStore(): T | undefined;
+    run<R>(store: T, callback: () => R): R;
 }
 
-/** Returns the current MCP tool-call context, or throws when called outside a tool handler. */
+function createContextStorage(): ContextStorageLike<MutableMcpToolCallContext> {
+    try {
+        const asyncHooks = require('async_hooks');
+        if (asyncHooks && typeof asyncHooks.AsyncLocalStorage === 'function') {
+            return new asyncHooks.AsyncLocalStorage();
+        }
+    } catch {}
+    // Fallback stack for Node < 12.17 builds without AsyncLocalStorage
+    let currentStore: MutableMcpToolCallContext | undefined;
+    return {
+        getStore(): MutableMcpToolCallContext | undefined {
+            return currentStore;
+        },
+        run<R>(store: MutableMcpToolCallContext, callback: () => R): R {
+            const prev = currentStore;
+            currentStore = store;
+            try {
+                return callback();
+            } finally {
+                currentStore = prev;
+            }
+        }
+    };
+}
+
+const toolCallContextStorage = createContextStorage();
+
+export function getCurrentToolCallContext(): Readonly<McpToolCallContext> | undefined {
+    const store = toolCallContextStorage.getStore();
+    return store ? store.publicContext : undefined;
+}
+
 export function requireMcpToolCallContext(): Readonly<McpToolCallContext> {
     const context = getCurrentToolCallContext();
     if (!context) {
@@ -36,37 +64,32 @@ export function requireMcpToolCallContext(): Readonly<McpToolCallContext> {
     return context;
 }
 
-/** Runs a complete MCP tool call in an isolated asynchronous context. */
 export function runWithMcpToolCallContext<T>(
     headers: McpRequestHeaders | undefined,
-    callback: () => T,
+    callback: () => T
 ): T {
     const headerSnapshot = snapshotHeaders(headers);
     const mutableContext = {
         lifecycleState: 'running' as McpToolCallLifecycleState,
-        finalizers: new Map<string | symbol, ToolCallFinalizer>(),
+        finalizers: new Map<string | symbol, ToolCallFinalizer>()
     } as MutableMcpToolCallContext;
     const publicContext: Readonly<McpToolCallContext> = Object.freeze({
-        operationId: randomUUID(),
+        operationId: randomUuidV4(),
         get lifecycleState() {
             return mutableContext.lifecycleState;
         },
         getHeader(name: string): string | undefined {
             return headerSnapshot.get(name.toLowerCase());
-        },
+        }
     });
     mutableContext.publicContext = publicContext;
 
     return toolCallContextStorage.run(mutableContext, callback);
 }
 
-/**
- * Registers a finalizer for the current MCP tool call. Only the first callback for each key is
- * retained, allowing callers to register the same cleanup safely more than once per tool call.
- */
 export function registerToolCallFinalizer(
     key: string | symbol,
-    callback: () => void | Promise<void>,
+    callback: () => void | Promise<void>
 ): void {
     const context = requireMutableContext();
     if (context.lifecycleState !== 'running') {
@@ -78,16 +101,11 @@ export function registerToolCallFinalizer(
     if (typeof callback !== 'function') {
         throw new TypeError('MCP tool-call finalizer must be a function');
     }
-
     if (!context.finalizers.has(key)) {
         context.finalizers.set(key, callback);
     }
 }
 
-/**
- * Runs all finalizers for the current MCP tool call in registration order. A failure does not
- * prevent later finalizers from running, and the context always transitions to `completed`.
- */
 export function completeMcpToolCallContext(): Promise<void> {
     const context = requireMutableContext();
     if (context.completionPromise) {
@@ -98,7 +116,7 @@ export function completeMcpToolCallContext(): Promise<void> {
     }
 
     context.lifecycleState = 'completing';
-    const finalizers = [...context.finalizers.values()];
+    const finalizers = Array.from(context.finalizers.values());
     context.finalizers.clear();
 
     context.completionPromise = Promise.resolve().then(async () => {
@@ -111,16 +129,11 @@ export function completeMcpToolCallContext(): Promise<void> {
                     errors.push(error);
                 }
             }
-
             if (errors.length === 1) {
                 throw errors[0];
             }
             if (errors.length > 1) {
-                if (typeof (globalThis as any).AggregateError !== 'undefined') {
-                    throw new (globalThis as any).AggregateError(errors, 'Multiple MCP tool-call finalizers failed');
-                } else {
-                    throw new Error(`Multiple MCP tool-call finalizers failed: ${errors.map(String).join('; ')}`);
-                }
+                throw new Error(`Multiple MCP tool-call finalizers failed: ${errors.map(String).join('; ')}`);
             }
         } finally {
             context.lifecycleState = 'completed';
@@ -143,18 +156,15 @@ function snapshotHeaders(headers: McpRequestHeaders | undefined): ReadonlyMap<st
     if (!headers) {
         return snapshot;
     }
-
     for (const [name, value] of Object.entries(headers)) {
         const normalizedName = name.toLowerCase();
         if (snapshot.has(normalizedName)) {
             continue;
         }
-
-        const firstValue = typeof value === 'string' ? value : value?.[0];
+        const firstValue = typeof value === 'string' ? value : (Array.isArray(value) ? value[0] : undefined);
         if (firstValue !== undefined) {
             snapshot.set(normalizedName, firstValue);
         }
     }
-
     return snapshot;
 }

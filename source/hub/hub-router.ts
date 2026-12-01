@@ -1,7 +1,7 @@
-import * as crypto from 'crypto';
 import * as path from 'path';
 import { ToolDefinition } from '../types';
 import { sanitizeJsonSchemaForGemini } from '../utils/schema-compat';
+import { randomUuidV4 } from '../utils/compat-uuid';
 import {
     ConnectedEditorSummary,
     DEFAULT_RPC_TIMEOUT_MS,
@@ -377,7 +377,7 @@ export class HubRouter {
             );
         }
 
-        const reqId = crypto.randomUUID();
+        const reqId = randomUuidV4();
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pendingRpcs.delete(reqId);

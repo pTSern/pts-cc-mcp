@@ -4,11 +4,8 @@ import * as url from 'url';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
-import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fixCommonJsonIssues } from '../utils/json-utils';
+import { randomUuidV4 } from '../utils/compat-uuid';
 import { EXTENSION_NAME } from '../constants';
 import {
     DEFAULT_HUB_PORTS,
@@ -27,17 +24,18 @@ import { NdjsonConnection } from './ndjson-socket';
 import { HubRouter } from './hub-router';
 
 interface StreamableSession {
-    transport: StreamableHTTPServerTransport;
-    server: McpServer;
+    sessionId: string;
     scopedProjectId?: string;
     lastActive: number;
+    sseResponses: Set<http.ServerResponse>;
 }
 
 interface SseSession {
-    transport: SSEServerTransport;
-    server: McpServer;
+    sessionId: string;
+    res: http.ServerResponse;
     scopedProjectId?: string;
     lastActive: number;
+    keepAliveTimer: NodeJS.Timeout;
 }
 
 export interface HubDaemonOptions {
@@ -58,6 +56,11 @@ export const EXIT_ALREADY_RUNNING = 0;
 export const EXIT_FATAL = 1;
 export const EXIT_HTTP_PORT_CONFLICT = 2;
 
+/**
+ * Zero-dependency pure Node.js HTTP MCP Hub Daemon (compatible with Node 12.18+ through 22+).
+ * Implements MCP Streamable HTTP (2025-03-26 / 2024-11-05), Legacy SSE, Direct JSON-RPC,
+ * URL-scoped project pinning (/mcp/:projectId, /sse/:projectId), and OS Named Pipe routing.
+ */
 export class HubDaemon {
     private opts: HubDaemonOptions;
     private router: HubRouter;
@@ -109,7 +112,7 @@ export class HubDaemon {
         try {
             await this.startHttpServer();
         } catch (err: any) {
-            this.log('ERROR', `HTTP server failed to bind port ${this.opts.port}: ${err?.message || err}`);
+            this.log('ERROR', `HTTP server failed to bind port ${this.opts.port}: ${err && err.message ? err.message : err}`);
             if (err && err.code === 'EADDRINUSE') {
                 const isExistingHub = await this.probeExistingHubHttp();
                 const wrapped: any = new Error(err.message);
@@ -122,7 +125,7 @@ export class HubDaemon {
         try {
             await this.startPipeServer();
         } catch (err: any) {
-            this.log('ERROR', `Pipe server failed to bind ${this.opts.pipePath}: ${err?.message || err}`);
+            this.log('ERROR', `Pipe server failed to bind ${this.opts.pipePath}: ${err && err.message ? err.message : err}`);
             if (this.httpServer) {
                 try { this.httpServer.close(); } catch {}
                 this.httpServer = null;
@@ -154,7 +157,7 @@ export class HubDaemon {
                     res.on('end', () => {
                         try {
                             const j = JSON.parse(raw);
-                            resolve(j && j.mode === 'hub' && j.engineFamily === this.opts.engineFamily);
+                            resolve(Boolean(j && j.mode === 'hub' && j.engineFamily === this.opts.engineFamily));
                         } catch {
                             resolve(false);
                         }
@@ -170,7 +173,6 @@ export class HubDaemon {
     }
 
     private async startPipeServer(): Promise<void> {
-        // On POSIX, clean up stale socket file if no listener responds
         if (process.platform !== 'win32' && fs.existsSync(this.opts.pipePath)) {
             const alive = await this.probePipeAlive(this.opts.pipePath);
             if (alive) {
@@ -230,7 +232,7 @@ export class HubDaemon {
                 case 'tools_updated': {
                     if (registeredKey) {
                         this.router.updateEditorTools(registeredKey, msg);
-                        this.log('INFO', `Updated tools for '${registeredKey}' (count=${msg.tools?.length ?? 0})`);
+                        this.log('INFO', `Updated tools for '${registeredKey}' (count=${msg.tools ? msg.tools.length : 0})`);
                     }
                     break;
                 }
@@ -267,10 +269,10 @@ export class HubDaemon {
     private async startHttpServer(): Promise<void> {
         this.httpServer = http.createServer((req, res) => {
             this.handleHttpRequest(req, res).catch((err) => {
-                this.log('ERROR', `Unhandled HTTP error: ${err?.message || err}`);
+                this.log('ERROR', `Unhandled HTTP error: ${err && err.message ? err.message : err}`);
                 if (!res.headersSent) {
                     res.writeHead(500, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ error: 'Internal hub error', details: err?.message }));
+                    res.end(JSON.stringify({ error: 'Internal hub error', details: err && err.message ? err.message : String(err) }));
                 }
             });
         });
@@ -304,12 +306,6 @@ export class HubDaemon {
         );
     }
 
-    /**
-     * Protect against cross-origin browser CSRF & DNS rebinding attacks while allowing:
-     * - Non-browser MCP clients (no Origin header)
-     * - Electron Cocos Creator Editor panels (Origin: 'null', 'file://', 'app://')
-     * - Local loopback dev tools (http(s)://127.0.0.1, localhost, [::1])
-     */
     private isAllowedOrigin(origin: string | undefined): boolean {
         if (!origin) return true;
         const o = origin.trim().toLowerCase();
@@ -317,8 +313,8 @@ export class HubDaemon {
             return true;
         }
         try {
-            const u = new URL(o);
-            const host = u.hostname.toLowerCase();
+            const parsed = url.parse(o);
+            const host = (parsed.hostname || '').toLowerCase();
             return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
         } catch {
             return false;
@@ -331,128 +327,93 @@ export class HubDaemon {
         return a.toLowerCase() === b.toLowerCase();
     }
 
-    private createMcpServerInstance(scopedProjectId?: string): McpServer {
-        const server = new McpServer({
-            name: `${EXTENSION_NAME}-hub-${this.opts.engineFamily}`,
-            version: this.opts.version
-        }, {
-            capabilities: {
-                tools: {
-                    listChanged: true
-                },
-                resources: {
-                    subscribe: true,
-                    listChanged: true
-                },
-                logging: {}
-            }
-        });
-
-        server.server.setRequestHandler(ListToolsRequestSchema, async () => {
-            return { tools: this.router.getAggregatedTools(scopedProjectId) };
-        });
-
-        server.server.setRequestHandler(CallToolRequestSchema, async (request, extra: any) => {
-            const { name, arguments: args } = request.params;
-            const headers: Record<string, string | string[] | undefined> | undefined = extra?.requestInfo?.headers;
-            const headerTarget = this.extractHeaderTarget(headers);
-
-            const toolResult = await this.dispatchToolCall(name, args, {
-                scopedProjectId,
-                headerTarget,
-                headers
-            });
-            return this.formatMcpToolContent(toolResult);
-        });
-
-        this.setupResources(server, scopedProjectId);
-        return server;
-    }
-
-    private setupResources(server: McpServer, scopedProjectId?: string): void {
-        server.resource(
-            'connected-editors',
-            'cocos://editors',
+    private getResourcesList(): Array<{ uri: string; name: string; description: string; mimeType: string }> {
+        return [
             {
-                title: 'Connected Cocos Creator Editors',
-                description: 'List of all Cocos Creator editors currently connected to this MCP Hub',
+                uri: 'cocos://editors',
+                name: 'connected-editors',
+                description: 'List of all Cocos Creator 2.4.x editors currently connected to this MCP Hub',
                 mimeType: 'application/json'
             },
-            async (uri: URL) => {
-                const payload = await this.router.executeEditorListTool({ action: 'list' }, scopedProjectId);
-                return {
-                    contents: [{
-                        uri: uri.href,
-                        mimeType: 'application/json',
-                        text: JSON.stringify(payload.data || payload, null, 2)
-                    }]
-                };
-            }
-        );
-
-        server.resource(
-            'project-assets-by-type',
-            new ResourceTemplate('cocos://assets/{ccType}', { list: undefined }),
             {
-                title: 'Project Assets by Type',
-                description: 'Query project assets filtered by ccType, e.g. cc.ImageAsset, cc.Prefab, cc.Material, cc.SceneAsset, cc.Script',
-                mimeType: 'application/json'
-            },
-            async (uri: URL, variables: Record<string, any>) => {
-                const ccType = String(variables.ccType || '');
-                return await this.readRemoteResource(uri.href, scopedProjectId, { kind: 'assets', ccType });
-            }
-        );
-
-        server.resource(
-            'current-scene-hierarchy',
-            'cocos://scene/hierarchy',
-            {
-                title: 'Current Scene Hierarchy',
+                uri: 'cocos://scene/hierarchy',
+                name: 'current-scene-hierarchy',
                 description: 'Snapshot of active scene node tree and hierarchy',
                 mimeType: 'application/json'
-            },
-            async (uri: URL) => {
-                return await this.readRemoteResource(uri.href, scopedProjectId, { kind: 'scene_hierarchy' });
             }
-        );
+        ];
+    }
 
-        server.resource(
-            'scoped-project-assets-by-type',
-            new ResourceTemplate('cocos://{projectId}/assets/{ccType}', { list: undefined }),
+    private getResourceTemplatesList(): Array<{ uriTemplate: string; name: string; description: string; mimeType: string }> {
+        return [
             {
-                title: 'Scoped Project Assets by Type',
+                uriTemplate: 'cocos://assets/{ccType}',
+                name: 'project-assets-by-type',
+                description: 'Query project assets filtered by assetType, e.g. sprite-frame, texture, prefab, scene, typescript',
+                mimeType: 'application/json'
+            },
+            {
+                uriTemplate: 'cocos://{projectId}/assets/{ccType}',
+                name: 'scoped-project-assets-by-type',
                 description: 'Query assets for a specific connected Cocos project by projectId',
                 mimeType: 'application/json'
             },
-            async (uri: URL, variables: Record<string, any>) => {
-                const decoded = this.safeDecodeUriComponent(String(variables.projectId || ''));
-                if (!decoded) return this.resourceError(uri.href, 'Malformed projectId in URI');
-                const ccType = String(variables.ccType || '');
-                if (scopedProjectId && scopedProjectId.toLowerCase() !== decoded.toLowerCase()) {
-                    return this.resourceError(uri.href, `Session is pinned to '${scopedProjectId}' and cannot read '${decoded}'`);
-                }
-                return await this.readRemoteResource(uri.href, decoded, { kind: 'assets', ccType });
-            }
-        );
-
-        server.resource(
-            'scoped-scene-hierarchy',
-            new ResourceTemplate('cocos://{projectId}/scene/hierarchy', { list: undefined }),
             {
-                title: 'Scoped Scene Hierarchy',
+                uriTemplate: 'cocos://{projectId}/scene/hierarchy',
+                name: 'scoped-scene-hierarchy',
                 description: 'Snapshot of active scene node tree for a specific connected Cocos project by projectId',
                 mimeType: 'application/json'
-            },
-            async (uri: URL, variables: Record<string, any>) => {
-                const decoded = this.safeDecodeUriComponent(String(variables.projectId || ''));
-                if (!decoded) return this.resourceError(uri.href, 'Malformed projectId in URI');
-                if (scopedProjectId && scopedProjectId.toLowerCase() !== decoded.toLowerCase()) {
-                    return this.resourceError(uri.href, `Session is pinned to '${scopedProjectId}' and cannot read '${decoded}'`);
-                }
-                return await this.readRemoteResource(uri.href, decoded, { kind: 'scene_hierarchy' });
             }
-        );
+        ];
+    }
+
+    private async handleReadResource(uriStr: string, scopedProjectId?: string): Promise<any> {
+        if (!uriStr || typeof uriStr !== 'string') {
+            throw new Error('Resource uri is required');
+        }
+
+        if (uriStr === 'cocos://editors') {
+            const payload = await this.router.executeEditorListTool({ action: 'list' }, scopedProjectId);
+            return {
+                contents: [{
+                    uri: uriStr,
+                    mimeType: 'application/json',
+                    text: JSON.stringify(payload.data || payload, null, 2)
+                }]
+            };
+        }
+
+        if (uriStr === 'cocos://scene/hierarchy') {
+            return await this.readRemoteResource(uriStr, scopedProjectId, { kind: 'scene_hierarchy' });
+        }
+
+        if (uriStr.startsWith('cocos://assets/')) {
+            const ccType = this.safeDecodeUriComponent(uriStr.slice('cocos://assets/'.length)) || '';
+            return await this.readRemoteResource(uriStr, scopedProjectId, { kind: 'assets', ccType });
+        }
+
+        const scopedHierMatch = uriStr.match(/^cocos:\/\/([^/]+)\/scene\/hierarchy$/);
+        if (scopedHierMatch) {
+            const targetId = this.safeDecodeUriComponent(scopedHierMatch[1]);
+            if (!targetId) return this.resourceError(uriStr, 'Malformed projectId in URI');
+            if (scopedProjectId && scopedProjectId.toLowerCase() !== targetId.toLowerCase()) {
+                return this.resourceError(uriStr, `Session is pinned to '${scopedProjectId}' and cannot read '${targetId}'`);
+            }
+            return await this.readRemoteResource(uriStr, targetId, { kind: 'scene_hierarchy' });
+        }
+
+        const scopedAssetsMatch = uriStr.match(/^cocos:\/\/([^/]+)\/assets\/(.*)$/);
+        if (scopedAssetsMatch) {
+            const targetId = this.safeDecodeUriComponent(scopedAssetsMatch[1]);
+            const ccType = this.safeDecodeUriComponent(scopedAssetsMatch[2] || '') || '';
+            if (!targetId) return this.resourceError(uriStr, 'Malformed projectId in URI');
+            if (scopedProjectId && scopedProjectId.toLowerCase() !== targetId.toLowerCase()) {
+                return this.resourceError(uriStr, `Session is pinned to '${scopedProjectId}' and cannot read '${targetId}'`);
+            }
+            return await this.readRemoteResource(uriStr, targetId, { kind: 'assets', ccType });
+        }
+
+        return this.resourceError(uriStr, `Unknown resource URI: ${uriStr}`);
     }
 
     private async readRemoteResource(uriHref: string, targetProjectId: string | undefined, params: any): Promise<any> {
@@ -466,11 +427,11 @@ export class HubDaemon {
                 contents: [{
                     uri: uriHref,
                     mimeType: 'application/json',
-                    text: typeof data === 'string' ? data : JSON.stringify(data ?? {}, null, 2)
+                    text: typeof data === 'string' ? data : JSON.stringify(data !== undefined ? data : {}, null, 2)
                 }]
             };
         } catch (err: any) {
-            return this.resourceError(uriHref, err?.message || String(err));
+            return this.resourceError(uriHref, err && err.message ? err.message : String(err));
         }
     }
 
@@ -551,7 +512,7 @@ export class HubDaemon {
         } catch (err: any) {
             return {
                 success: false,
-                error: err?.message || String(err),
+                error: err && err.message ? err.message : String(err),
                 projectId: resolved.editor.assignedProjectId
             };
         }
@@ -612,7 +573,6 @@ export class HubDaemon {
             return;
         }
 
-        // Reflect only validated loopback/editor origins (never wildcard '*')
         if (originHeader) {
             res.setHeader('Access-Control-Allow-Origin', originHeader);
             res.setHeader('Vary', 'Origin');
@@ -633,7 +593,6 @@ export class HubDaemon {
         const parsedUrl = url.parse(req.url || '', true);
         const pathname = parsedUrl.pathname || '/';
 
-        // Require JSON Content-Type on mutating POST endpoints to block browser simple-form/text-plain CSRF
         if (req.method === 'POST' && pathname !== '/reload' && pathname !== '/api/reload' && pathname !== '/hub/shutdown') {
             const ct = String(req.headers['content-type'] || '').toLowerCase();
             if (ct && !ct.includes('application/json') && !ct.includes('+json')) {
@@ -710,7 +669,8 @@ export class HubDaemon {
                 activeStreamableSessions: this.streamableSessions.size,
                 connectedEditorCount: roster.length,
                 connectedEditors: roster,
-                version: this.opts.version
+                version: this.opts.version,
+                nodeVersion: process.version
             }));
             return;
         }
@@ -758,30 +718,34 @@ export class HubDaemon {
         res: http.ServerResponse,
         scopedProjectId?: string
     ): Promise<void> {
-        try {
-            const transport = new SSEServerTransport('/messages', res);
-            const server = this.createMcpServerInstance(scopedProjectId);
-            const sessionId = transport.sessionId;
+        const sessionId = randomUuidV4();
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive'
+        });
 
-            this.sseSessions.set(sessionId, {
-                transport,
-                server,
-                scopedProjectId,
-                lastActive: Date.now()
-            });
-
-            transport.onclose = () => {
-                this.sseSessions.delete(sessionId);
-            };
-
-            await server.connect(transport);
-        } catch (error: any) {
-            this.log('ERROR', `Failed to establish SSE connection: ${error?.message || error}`);
-            if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: `Failed to establish SSE connection: ${error?.message}` }));
+        const keepAliveTimer = setInterval(() => {
+            if (!res.writableEnded) {
+                try { res.write(': keepalive\n\n'); } catch {}
             }
-        }
+        }, 25_000);
+
+        const session: SseSession = {
+            sessionId,
+            res,
+            scopedProjectId,
+            lastActive: Date.now(),
+            keepAliveTimer
+        };
+        this.sseSessions.set(sessionId, session);
+
+        res.on('close', () => {
+            clearInterval(keepAliveTimer);
+            this.sseSessions.delete(sessionId);
+        });
+
+        res.write(`event: endpoint\ndata: /messages?sessionId=${encodeURIComponent(sessionId)}\n\n`);
     }
 
     private async handleSSEPostMessage(
@@ -803,18 +767,37 @@ export class HubDaemon {
         try {
             body = await this.readRequestBody(req);
         } catch (readErr: any) {
-            res.writeHead(readErr?.statusCode || 400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: readErr?.message || 'Failed to read request body' }));
+            res.writeHead(readErr && readErr.statusCode ? readErr.statusCode : 400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: readErr && readErr.message ? readErr.message : 'Failed to read request body' }));
             return;
         }
         const parsedBody = this.parseJsonLenient(body);
+        if (!parsedBody) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid JSON payload' }));
+            return;
+        }
 
-        try {
-            await session.transport.handlePostMessage(req, res, parsedBody);
-        } catch (err: any) {
-            if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: err?.message || String(err) }));
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ accepted: true }));
+
+        const messages = Array.isArray(parsedBody) ? parsedBody : [parsedBody];
+        for (const msg of messages) {
+            if (!msg || typeof msg !== 'object') continue;
+            if (msg.id === undefined || msg.id === null) {
+                // Notification (e.g. notifications/initialized) -> no response frame
+                continue;
+            }
+            const rpcRes = await this.handleJsonRpcMessage(msg, {
+                scopedProjectId: session.scopedProjectId,
+                headerTarget: this.extractHeaderTarget(req.headers),
+                queryTarget: typeof parsedUrl.query.projectId === 'string' ? parsedUrl.query.projectId : undefined,
+                headers: req.headers
+            });
+            if (!session.res.writableEnded) {
+                try {
+                    session.res.write(`event: message\ndata: ${JSON.stringify(rpcRes)}\n\n`);
+                } catch {}
             }
         }
     }
@@ -826,25 +809,44 @@ export class HubDaemon {
         scopedProjectId?: string
     ): Promise<void> {
         const sessionId = (req.headers['mcp-session-id'] as string) || (parsedUrl.query.sessionId as string);
-        if (sessionId) {
-            const session = this.streamableSessions.get(sessionId);
-            if (!session) {
-                res.writeHead(404, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: `Unknown or expired MCP session: ${sessionId}` }));
-                return;
-            }
-            if (!this.scopesMatch(session.scopedProjectId, scopedProjectId)) {
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: 'MCP session scope mismatch' }));
-                return;
-            }
-            session.lastActive = Date.now();
-            await session.transport.handleRequest(req, res);
+        if (!sessionId) {
+            res.writeHead(405, { 'Allow': 'POST, DELETE, OPTIONS', 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'GET on /mcp requires a valid Mcp-Session-Id from POST initialize' }));
             return;
         }
 
-        res.writeHead(405, { 'Allow': 'POST, DELETE, OPTIONS', 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'GET on /mcp requires a valid Mcp-Session-Id from POST initialize' }));
+        const session = this.streamableSessions.get(sessionId);
+        if (!session) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `Unknown or expired MCP session: ${sessionId}` }));
+            return;
+        }
+        if (!this.scopesMatch(session.scopedProjectId, scopedProjectId)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'MCP session scope mismatch' }));
+            return;
+        }
+
+        session.lastActive = Date.now();
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive',
+            'Mcp-Session-Id': sessionId
+        });
+        res.write(': connected\n\n');
+        session.sseResponses.add(res);
+
+        const timer = setInterval(() => {
+            if (!res.writableEnded) {
+                try { res.write(': keepalive\n\n'); } catch {}
+            }
+        }, 25_000);
+
+        res.on('close', () => {
+            clearInterval(timer);
+            session.sseResponses.delete(res);
+        });
     }
 
     private async handleStreamableHttpDelete(
@@ -861,7 +863,10 @@ export class HubDaemon {
                 res.end(JSON.stringify({ error: 'Cannot delete an MCP session belonging to a different project scope' }));
                 return;
             }
-            try { await session.transport.close(); } catch {}
+            for (const sseRes of session.sseResponses) {
+                try { sseRes.end(); } catch {}
+            }
+            session.sseResponses.clear();
             this.streamableSessions.delete(sessionId);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: true, message: `Session ${sessionId} closed` }));
@@ -881,22 +886,34 @@ export class HubDaemon {
         try {
             body = await this.readRequestBody(req);
         } catch (readErr: any) {
-            res.writeHead(readErr?.statusCode || 400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: readErr?.message || 'Failed to read request body' }));
+            res.writeHead(readErr && readErr.statusCode ? readErr.statusCode : 400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: readErr && readErr.message ? readErr.message : 'Failed to read request body' }));
             return;
         }
 
         const parsedMessage = this.parseJsonLenient(body);
-        const sessionId = (req.headers['mcp-session-id'] as string) || (parsedUrl.query.sessionId as string);
+        if (!parsedMessage) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32700, message: 'Parse error: empty or invalid JSON body' }
+            }));
+            return;
+        }
 
-        // 1. Caller supplied a session ID -> must match an existing session AND its exact scope (404/403 per MCP spec)
+        const sessionId = (req.headers['mcp-session-id'] as string) || (parsedUrl.query.sessionId as string);
+        const queryTarget = typeof parsedUrl.query.projectId === 'string' ? parsedUrl.query.projectId : undefined;
+        const headerTarget = this.extractHeaderTarget(req.headers);
+
+        // 1. Existing session check (404 if unknown, 403 if scope mismatch)
         if (sessionId) {
             const session = this.streamableSessions.get(sessionId);
             if (!session) {
                 res.writeHead(404, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({
                     jsonrpc: '2.0',
-                    id: parsedMessage?.id ?? null,
+                    id: parsedMessage && parsedMessage.id !== undefined ? parsedMessage.id : null,
                     error: { code: -32001, message: `Session not found or expired: ${sessionId}` }
                 }));
                 return;
@@ -905,107 +922,100 @@ export class HubDaemon {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({
                     jsonrpc: '2.0',
-                    id: parsedMessage?.id ?? null,
+                    id: parsedMessage && parsedMessage.id !== undefined ? parsedMessage.id : null,
                     error: { code: -32002, message: 'MCP session project scope mismatch' }
                 }));
                 return;
             }
             session.lastActive = Date.now();
-            try {
-                await session.transport.handleRequest(req, res, parsedMessage);
-            } catch (err: any) {
-                this.log('WARN', `Streamable session ${sessionId} error: ${err?.message}`);
-                if (!res.headersSent) {
-                    res.writeHead(500, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({
-                        jsonrpc: '2.0',
-                        id: parsedMessage?.id ?? null,
-                        error: { code: -32603, message: err?.message || 'Session request error' }
-                    }));
-                }
-            }
+            await this.writeJsonRpcHttpResponse(res, parsedMessage, {
+                scopedProjectId: session.scopedProjectId,
+                headerTarget,
+                queryTarget,
+                headers: req.headers,
+                sessionId
+            });
             return;
         }
 
-        // 2. Initialize request -> create new Streamable HTTP session only once SDK confirms initialization
-        const isInit = parsedMessage && (
-            parsedMessage.method === 'initialize' ||
-            (Array.isArray(parsedMessage) && parsedMessage.some((m: any) => m.method === 'initialize'))
-        );
+        // 2. Initialize request -> allocate Streamable HTTP session and return Mcp-Session-Id
+        const messages = Array.isArray(parsedMessage) ? parsedMessage : [parsedMessage];
+        const hasInit = messages.some((m: any) => m && m.method === 'initialize');
 
-        if (isInit) {
-            let initializedId: string | null = null;
-            try {
-                const newSessionId = crypto.randomUUID();
-                const server = this.createMcpServerInstance(scopedProjectId);
-                const transport = new StreamableHTTPServerTransport({
-                    sessionIdGenerator: () => newSessionId,
-                    enableJsonResponse: true,
-                    onsessioninitialized: (sid: string) => {
-                        initializedId = sid;
-                        this.streamableSessions.set(sid, {
-                            transport,
-                            server,
-                            scopedProjectId,
-                            lastActive: Date.now()
-                        });
-                    }
-                });
-
-                transport.onclose = () => {
-                    if (initializedId) {
-                        this.streamableSessions.delete(initializedId);
-                    }
-                };
-
-                await server.connect(transport);
-                await transport.handleRequest(req, res, parsedMessage);
-                return;
-            } catch (initErr: any) {
-                if (initializedId) {
-                    this.streamableSessions.delete(initializedId);
-                }
-                if (res.headersSent) {
-                    return;
-                }
-                this.log('WARN', `Streamable init fallback to direct JSON-RPC: ${initErr?.message}`);
-            }
-        }
-
-        // 3. Stateless direct JSON-RPC 2.0 fallback (Cursor, CLI, panel test modal)
-        try {
-            if (!parsedMessage) {
-                throw new Error('Empty or invalid JSON request body');
-            }
-            const queryTarget = typeof parsedUrl.query.projectId === 'string'
-                ? parsedUrl.query.projectId
-                : undefined;
-            const headerTarget = this.extractHeaderTarget(req.headers);
-
-            const response = await this.handleDirectJsonRpc(parsedMessage, {
+        if (hasInit) {
+            const newSessionId = randomUuidV4();
+            this.streamableSessions.set(newSessionId, {
+                sessionId: newSessionId,
+                scopedProjectId,
+                lastActive: Date.now(),
+                sseResponses: new Set()
+            });
+            await this.writeJsonRpcHttpResponse(res, parsedMessage, {
                 scopedProjectId,
                 headerTarget,
                 queryTarget,
-                headers: req.headers
+                headers: req.headers,
+                sessionId: newSessionId
             });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(response));
-        } catch (error: any) {
-            if (!res.headersSent) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                    jsonrpc: '2.0',
-                    id: parsedMessage?.id ?? null,
-                    error: {
-                        code: -32700,
-                        message: `Parse error: ${error?.message || error}`
-                    }
-                }));
-            }
+            return;
         }
+
+        // 3. Stateless direct JSON-RPC 2.0 fallback
+        await this.writeJsonRpcHttpResponse(res, parsedMessage, {
+            scopedProjectId,
+            headerTarget,
+            queryTarget,
+            headers: req.headers
+        });
     }
 
-    private async handleDirectJsonRpc(
+    private async writeJsonRpcHttpResponse(
+        res: http.ServerResponse,
+        parsedMessage: any,
+        ctx: {
+            scopedProjectId?: string;
+            headerTarget?: string;
+            queryTarget?: string;
+            headers?: Record<string, string | string[] | undefined>;
+            sessionId?: string;
+        }
+    ): Promise<void> {
+        const isBatch = Array.isArray(parsedMessage);
+        const list = isBatch ? parsedMessage : [parsedMessage];
+
+        const responses: any[] = [];
+        for (const item of list) {
+            if (!item || typeof item !== 'object') {
+                responses.push({
+                    jsonrpc: '2.0',
+                    id: null,
+                    error: { code: -32600, message: 'Invalid Request' }
+                });
+                continue;
+            }
+            // JSON-RPC Notification (no id, e.g. notifications/initialized) -> no JSON-RPC response object
+            if (item.id === undefined || item.id === null) {
+                continue;
+            }
+            responses.push(await this.handleJsonRpcMessage(item, ctx));
+        }
+
+        const outHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (ctx.sessionId) {
+            outHeaders['Mcp-Session-Id'] = ctx.sessionId;
+        }
+
+        if (responses.length === 0) {
+            res.writeHead(202, outHeaders);
+            res.end();
+            return;
+        }
+
+        res.writeHead(200, outHeaders);
+        res.end(JSON.stringify(isBatch ? responses : responses[0]));
+    }
+
+    private async handleJsonRpcMessage(
         message: any,
         ctx: {
             scopedProjectId?: string;
@@ -1018,24 +1028,16 @@ export class HubDaemon {
         try {
             let result: any;
             switch (method) {
-                case 'tools/list':
-                    result = { tools: this.router.getAggregatedTools(ctx.scopedProjectId) };
-                    break;
-                case 'tools/call': {
-                    const { name, arguments: args } = params || {};
-                    const toolResult = await this.dispatchToolCall(name, args, ctx);
-                    result = this.formatMcpToolContent(toolResult);
-                    break;
-                }
-                case 'ping':
-                    result = {};
-                    break;
-                case 'initialize':
+                case 'initialize': {
+                    const clientProto = params && typeof params.protocolVersion === 'string'
+                        ? params.protocolVersion
+                        : '2024-11-05';
                     result = {
-                        protocolVersion: '2024-11-05',
+                        protocolVersion: clientProto === '2025-03-26' ? '2025-03-26' : '2024-11-05',
                         capabilities: {
                             tools: { listChanged: true },
-                            resources: { subscribe: true, listChanged: true, templates: true }
+                            resources: { subscribe: false, listChanged: true },
+                            logging: {}
                         },
                         serverInfo: {
                             name: `${EXTENSION_NAME}-hub-${this.opts.engineFamily}`,
@@ -1043,8 +1045,37 @@ export class HubDaemon {
                         }
                     };
                     break;
+                }
+                case 'ping':
+                    result = {};
+                    break;
+                case 'tools/list':
+                    result = { tools: this.router.getAggregatedTools(ctx.scopedProjectId) };
+                    break;
+                case 'tools/call': {
+                    const { name, arguments: args } = params || {};
+                    if (!name || typeof name !== 'string') {
+                        throw new Error('tools/call requires params.name');
+                    }
+                    const toolResult = await this.dispatchToolCall(name, args, ctx);
+                    result = this.formatMcpToolContent(toolResult);
+                    break;
+                }
+                case 'resources/list':
+                    result = { resources: this.getResourcesList() };
+                    break;
+                case 'resources/templates/list':
+                    result = { resourceTemplates: this.getResourceTemplatesList() };
+                    break;
+                case 'resources/read':
+                    result = await this.handleReadResource(params && params.uri, ctx.scopedProjectId);
+                    break;
                 default:
-                    throw new Error(`Unknown method: ${method}`);
+                    return {
+                        jsonrpc: '2.0',
+                        id,
+                        error: { code: -32601, message: `Method not found: ${method}` }
+                    };
             }
             return { jsonrpc: '2.0', id, result };
         } catch (error: any) {
@@ -1053,7 +1084,7 @@ export class HubDaemon {
                 id,
                 error: {
                     code: -32603,
-                    message: error?.message || String(error)
+                    message: error && error.message ? error.message : String(error)
                 }
             };
         }
@@ -1069,14 +1100,13 @@ export class HubDaemon {
         try {
             body = await this.readRequestBody(req);
         } catch (readErr: any) {
-            res.writeHead(readErr?.statusCode || 400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: readErr?.message || 'Failed to read request body' }));
+            res.writeHead(readErr && readErr.statusCode ? readErr.statusCode : 400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: readErr && readErr.message ? readErr.message : 'Failed to read request body' }));
             return;
         }
 
         const pathParts = pathname.split('/').filter(Boolean);
 
-        // Support both /api/{category}/{tool} and /api/p/{projectId}/{category}/{tool}
         let scopedProjectId: string | undefined;
         let category: string;
         let toolName: string;
@@ -1123,16 +1153,12 @@ export class HubDaemon {
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-            success: result?.success !== false,
+            success: result ? result.success !== false : false,
             tool: fullToolName,
             result
         }));
     }
 
-    /**
-     * Collect raw Buffer chunks with size cap and decode UTF-8 once to prevent
-     * corrupting multi-byte UTF-8 sequences (Vietnamese/Chinese) split across TCP frames.
-     */
     private readRequestBody(req: http.IncomingMessage): Promise<string> {
         return new Promise((resolve, reject) => {
             const chunks: Buffer[] = [];
@@ -1186,13 +1212,17 @@ export class HubDaemon {
         const MAX_IDLE_MS = 30 * 60 * 1000;
         for (const [id, session] of this.streamableSessions.entries()) {
             if (now - session.lastActive > MAX_IDLE_MS) {
-                try { session.transport.close(); } catch {}
+                for (const sseRes of session.sseResponses) {
+                    try { sseRes.end(); } catch {}
+                }
+                session.sseResponses.clear();
                 this.streamableSessions.delete(id);
             }
         }
         for (const [id, session] of this.sseSessions.entries()) {
             if (now - session.lastActive > MAX_IDLE_MS) {
-                try { session.transport.close(); } catch {}
+                clearInterval(session.keepAliveTimer);
+                try { session.res.end(); } catch {}
                 this.sseSessions.delete(id);
             }
         }
@@ -1236,7 +1266,7 @@ export class HubDaemon {
             fs.writeFileSync(tmp, JSON.stringify(info, null, 2), { encoding: 'utf8', mode: 0o600 });
             fs.renameSync(tmp, this.opts.registryPath);
         } catch (err: any) {
-            this.log('WARN', `Failed to write registry file: ${err?.message}`);
+            this.log('WARN', `Failed to write registry file: ${err && err.message ? err.message : err}`);
         }
     }
 
@@ -1263,12 +1293,16 @@ export class HubDaemon {
         this.router.closeAll(reason);
 
         for (const session of this.streamableSessions.values()) {
-            try { session.transport.close(); } catch {}
+            for (const sseRes of session.sseResponses) {
+                try { sseRes.end(); } catch {}
+            }
+            session.sseResponses.clear();
         }
         this.streamableSessions.clear();
 
         for (const session of this.sseSessions.values()) {
-            try { session.transport.close(); } catch {}
+            clearInterval(session.keepAliveTimer);
+            try { session.res.end(); } catch {}
         }
         this.sseSessions.clear();
 
@@ -1302,7 +1336,7 @@ function readPackageVersion(): string {
             }
         } catch {}
     }
-    return '1.9.0';
+    return '2.0.0';
 }
 
 function parseCliOptions(): HubDaemonOptions {
@@ -1315,10 +1349,10 @@ function parseCliOptions(): HubDaemonOptions {
         }
     }
 
-    const familyRaw = argMap.family || process.env.PTS_MCP_HUB_FAMILY || '3x';
-    const engineFamily: EngineFamily = familyRaw === '2x' ? '2x' : '3x';
+    const familyRaw = argMap.family || process.env.PTS_MCP_HUB_FAMILY || '2x';
+    const engineFamily: EngineFamily = familyRaw === '3x' ? '3x' : '2x';
     const port = Number(argMap.port || process.env.PTS_MCP_HUB_PORT || DEFAULT_HUB_PORTS[engineFamily]);
-    const idleRaw = argMap['idle-ms'] ?? process.env.PTS_MCP_HUB_IDLE_MS;
+    const idleRaw = argMap['idle-ms'] !== undefined ? argMap['idle-ms'] : process.env.PTS_MCP_HUB_IDLE_MS;
     const idleShutdownMs = idleRaw !== undefined ? Number(idleRaw) : DEFAULT_IDLE_SHUTDOWN_MS;
     const pipePath = argMap.pipe || getHubPipePath(engineFamily, port);
     const registryPath = argMap.registry || getHubRegistryPath(engineFamily, port);
@@ -1338,7 +1372,6 @@ function parseCliOptions(): HubDaemonOptions {
     };
 }
 
-// Standalone daemon entrypoint
 if (require.main === module) {
     const opts = parseCliOptions();
     const daemon = new HubDaemon(opts);
@@ -1349,7 +1382,7 @@ if (require.main === module) {
         try {
             fs.appendFileSync(
                 opts.logPath,
-                `[${new Date().toISOString()}] [ERROR] Uncaught exception: ${err?.stack || err}\n`
+                `[${new Date().toISOString()}] [ERROR] Uncaught exception: ${err && err.stack ? err.stack : err}\n`
             );
         } catch {}
     });
@@ -1362,7 +1395,7 @@ if (require.main === module) {
         try {
             fs.appendFileSync(
                 opts.logPath,
-                `[${new Date().toISOString()}] [ERROR] Fatal HubDaemon start error (${err?.code || 'ERR'}): ${err?.stack || err}\n`
+                `[${new Date().toISOString()}] [ERROR] Fatal HubDaemon start error (${(err && err.code) || 'ERR'}): ${err && err.stack ? err.stack : err}\n`
             );
         } catch {}
         process.exit(exitCode);
