@@ -111,9 +111,12 @@ export class EditorHubClient {
         };
     }
 
-    public updateConfig(partial: Partial<EditorHubClientConfig>): void {
-        const portChanged = partial.port !== undefined && partial.port !== this.config.port;
-        const idChanged = partial.requestedProjectId !== undefined && partial.requestedProjectId !== this.config.requestedProjectId;
+    public async updateConfig(partial: Partial<EditorHubClientConfig>): Promise<void> {
+        const prevPort = this.config.port;
+        const prevSlug = (this.config.requestedProjectId || '').trim();
+        const portChanged = partial.port !== undefined && partial.port !== prevPort;
+        const nextReqId = partial.requestedProjectId !== undefined ? partial.requestedProjectId.trim() : prevSlug;
+        const idChanged = partial.requestedProjectId !== undefined && nextReqId !== prevSlug;
         this.config = { ...this.config, ...partial };
         const slug = sanitizeProjectId(this.config.requestedProjectId, this.config.projectPath);
         this.state.requestedProjectId = slug;
@@ -124,7 +127,7 @@ export class EditorHubClient {
             this.state.scopedUrl = `http://127.0.0.1:${this.config.port}/mcp/${encodeURIComponent(slug)}`;
         }
         if ((portChanged || idChanged) && this.desiredConnected) {
-            this.reconnectNow().catch(() => {});
+            await this.reconnectNow();
         }
     }
 

@@ -83,19 +83,50 @@ export const methods: { [key: string]: (...any: any) => any } = {
     /**
      * @en Update server settings
      */
-    updateSettings(settings: MCPServerSettings) {
+    async updateSettings(settings: Partial<MCPServerSettings>) {
+        const prev = readSettings();
+        const rawPort = Number(settings?.port);
+        const port = Number.isFinite(rawPort) && rawPort >= 1024 && rawPort <= 65535
+            ? Math.floor(rawPort)
+            : (prev.port || 3121);
+        const rawMaxConn = Number(settings?.maxConnections);
+        const maxConnections = Number.isFinite(rawMaxConn) && rawMaxConn >= 1 && rawMaxConn <= 100
+            ? Math.floor(rawMaxConn)
+            : (prev.maxConnections || 10);
+        const projectId = typeof settings?.projectId === 'string'
+            ? settings.projectId.trim()
+            : (prev.projectId || '');
+
         const merged: MCPServerSettings = {
-            ...readSettings(),
-            ...settings,
-            enableDebugLog: (settings as any).enableDebugLog ?? (settings as any).debugLog ?? false
+            ...prev,
+            ...(settings || {}),
+            port,
+            maxConnections,
+            projectId,
+            autoStart: settings?.autoStart !== undefined ? Boolean(settings.autoStart) : Boolean(prev.autoStart),
+            enableDebugLog: Boolean(
+                (settings as any)?.enableDebugLog ?? (settings as any)?.debugLog ?? prev.enableDebugLog
+            )
         };
+
         saveSettings(merged);
+        let warning: string | undefined;
         if (mcpServer) {
-            mcpServer.updateSettings(merged);
+            try {
+                await mcpServer.updateSettings(merged);
+            } catch (e: any) {
+                warning = e?.message || String(e);
+            }
         } else {
             mcpServer = new MCPServer(merged);
         }
-        return { success: true, settings: merged };
+        console.log('[pTS MCP] Settings saved:', merged);
+        return {
+            success: true,
+            settings: merged,
+            status: mcpServer.getStatus(),
+            warning
+        };
     },
 
     /**

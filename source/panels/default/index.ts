@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'fs-extra';
 import { join } from 'path';
-import { createApp, App, defineComponent, ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import { createApp, App, defineComponent, ref, computed, onMounted, onUnmounted } from 'vue';
 import { EXTENSION_NAME } from '../../constants';
 import { enDict, zhDict, viDict } from '../../utils/i18n';
 
@@ -288,6 +288,10 @@ module.exports = Editor.Panel.define({
                     const availableTools = ref<ToolConfig[]>([]);
                     const toolCategories = ref<string[]>([]);
                     const settingsChanged = ref(false);
+                    const isSavingSettings = ref(false);
+                    const saveJustSucceeded = ref(false);
+                    const saveStatus = ref<{ ok: boolean; text: string } | null>(null);
+                    let saveFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 
                     // Computed properties
                     const statusClass = computed(() => ({
@@ -336,6 +340,10 @@ module.exports = Editor.Panel.define({
                                 await Editor.Message.request(EXTENSION_NAME, 'start-server');
                             }
                             console.log('[Vue App] Hub connection toggled');
+                            const freshStatus = await Editor.Message.request(EXTENSION_NAME, 'get-server-status').catch(() => null);
+                            if (freshStatus) {
+                                applyServerStatus(freshStatus);
+                            }
                         } catch (error) {
                             console.error('[Vue App] Failed to toggle Hub connection:', error);
                         } finally {
@@ -376,21 +384,112 @@ module.exports = Editor.Panel.define({
                         }, 4000);
                     };
                     
+                    const clearSaveFeedbackTimer = () => {
+                        if (saveFeedbackTimer) {
+                            clearTimeout(saveFeedbackTimer);
+                            saveFeedbackTimer = null;
+                        }
+                    };
+
+                    const markSettingsDirty = () => {
+                        settingsChanged.value = true;
+                        saveJustSucceeded.value = false;
+                        saveStatus.value = null;
+                        clearSaveFeedbackTimer();
+                    };
+
+                    const onPortChange = (e: any) => {
+                        const raw = Number(e?.target?.value);
+                        if (Number.isFinite(raw) && raw > 0) {
+                            settings.value.port = Math.max(1024, Math.min(65535, Math.floor(raw)));
+                        }
+                        markSettingsDirty();
+                    };
+
+                    const onAutoStartChange = (e: any) => {
+                        settings.value.autoStart = Boolean(e?.target?.value ?? e?.target?.checked);
+                        markSettingsDirty();
+                    };
+
+                    const onDebugLogChange = (e: any) => {
+                        settings.value.debugLog = Boolean(e?.target?.value ?? e?.target?.checked);
+                        markSettingsDirty();
+                    };
+
+                    const onMaxConnectionsChange = (e: any) => {
+                        const raw = Number(e?.target?.value);
+                        if (Number.isFinite(raw) && raw > 0) {
+                            settings.value.maxConnections = Math.max(1, Math.min(100, Math.floor(raw)));
+                        }
+                        markSettingsDirty();
+                    };
+
                     const saveSettings = async () => {
+                        if (isSavingSettings.value) return;
+                        isSavingSettings.value = true;
+                        saveJustSucceeded.value = false;
+                        saveStatus.value = null;
+                        clearSaveFeedbackTimer();
                         try {
+                            const rawPort = Number(settings.value.port);
+                            const normalizedPort = Number.isFinite(rawPort) && rawPort >= 1024 && rawPort <= 65535
+                                ? Math.floor(rawPort)
+                                : 3121;
+                            const rawMaxConn = Number(settings.value.maxConnections);
+                            const normalizedMaxConn = Number.isFinite(rawMaxConn) && rawMaxConn >= 1 && rawMaxConn <= 100
+                                ? Math.floor(rawMaxConn)
+                                : 10;
+                            const normalizedProjectId = String(settings.value.projectId || '').trim();
+
                             const settingsData = {
-                                port: settings.value.port,
-                                projectId: settings.value.projectId,
-                                autoStart: settings.value.autoStart,
-                                enableDebugLog: settings.value.debugLog,
-                                maxConnections: settings.value.maxConnections
+                                port: normalizedPort,
+                                projectId: normalizedProjectId,
+                                autoStart: Boolean(settings.value.autoStart),
+                                enableDebugLog: Boolean(settings.value.debugLog),
+                                maxConnections: normalizedMaxConn
                             };
-                            
+
                             const result = await Editor.Message.request(EXTENSION_NAME, 'update-settings', settingsData);
                             console.log('[Vue App] Save settings result:', result);
+                            if (!result || result.success === false) {
+                                throw new Error(result?.error || t('failed_to_save'));
+                            }
+
+                            if (result.settings) {
+                                settings.value = {
+                                    port: result.settings.port || normalizedPort,
+                                    projectId: result.settings.projectId || '',
+                                    autoStart: Boolean(result.settings.autoStart),
+                                    debugLog: Boolean(result.settings.enableDebugLog),
+                                    maxConnections: result.settings.maxConnections || normalizedMaxConn
+                                };
+                            }
+                            if (result.status) {
+                                applyServerStatus(result.status);
+                            }
+
                             settingsChanged.value = false;
-                        } catch (error) {
+                            saveJustSucceeded.value = true;
+                            saveStatus.value = {
+                                ok: !result.warning,
+                                text: result.warning
+                                    ? `${t('settings_saved')} (${result.warning})`
+                                    : t('settings_saved')
+                            };
+                            saveFeedbackTimer = setTimeout(() => {
+                                saveJustSucceeded.value = false;
+                                if (saveStatus.value?.ok) {
+                                    saveStatus.value = null;
+                                }
+                            }, 3000);
+                        } catch (error: any) {
                             console.error('[Vue App] Failed to save settings:', error);
+                            saveStatus.value = {
+                                ok: false,
+                                text: `${t('failed_to_save')}: ${error?.message || String(error)}`
+                            };
+                        } finally {
+                            isSavingSettings.value = false;
                         }
                     };
                     
@@ -523,10 +622,6 @@ module.exports = Editor.Panel.define({
                         return t('cat_' + category);
                     };
 
-                    watch(settings, () => {
-                        settingsChanged.value = true;
-                    }, { deep: true });
-
                     let statusPollTimer: ReturnType<typeof setInterval> | null = null;
 
                     const applyServerStatus = (result: any) => {
@@ -580,6 +675,7 @@ module.exports = Editor.Panel.define({
                             clearInterval(statusPollTimer);
                             statusPollTimer = null;
                         }
+                        clearSaveFeedbackTimer();
                     });
                     
                     // ==================== Test Modal State ====================
@@ -774,6 +870,9 @@ module.exports = Editor.Panel.define({
                         availableTools,
                         toolCategories,
                         settingsChanged,
+                        isSavingSettings,
+                        saveJustSucceeded,
+                        saveStatus,
                         testModal,
 
                         // Computed
@@ -788,6 +887,11 @@ module.exports = Editor.Panel.define({
                         toggleServer,
                         restartHub,
                         testHealth,
+                        markSettingsDirty,
+                        onPortChange,
+                        onAutoStartChange,
+                        onDebugLogChange,
+                        onMaxConnectionsChange,
                         saveSettings,
                         copyUrl,
                         copyScopedUrl,

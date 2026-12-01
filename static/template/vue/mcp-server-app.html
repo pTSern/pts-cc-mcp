@@ -188,6 +188,7 @@
                             type="text"
                             class="project-id-input font-mono"
                             v-model="settings.projectId"
+                            @input="markSettingsDirty"
                             :placeholder="assignedProjectId || 'auto (folder name)'"
                         />
                     </div>
@@ -199,7 +200,15 @@
                         <div class="setting-subtitle">Shared 3x Hub MCP port (default 3121)</div>
                     </div>
                     <div class="setting-control">
-                        <ui-num-input v-model="settings.port" :min="1024" :max="65535" :step="1" :disabled="serverRunning">
+                        <ui-num-input
+                            :value="settings.port"
+                            @change="onPortChange"
+                            @confirm="onPortChange"
+                            :min="1024"
+                            :max="65535"
+                            :step="1"
+                            :disabled="serverRunning"
+                        >
                         </ui-num-input>
                     </div>
                 </div>
@@ -210,7 +219,7 @@
                         <div class="setting-subtitle">Automatically start the server when Cocos Creator loads</div>
                     </div>
                     <div class="setting-control">
-                        <ui-checkbox v-model="settings.autoStart"></ui-checkbox>
+                        <ui-checkbox :value="settings.autoStart" @change="onAutoStartChange"></ui-checkbox>
                     </div>
                 </div>
 
@@ -220,7 +229,7 @@
                         <div class="setting-subtitle">Log detailed incoming MCP RPC calls to editor console</div>
                     </div>
                     <div class="setting-control">
-                        <ui-checkbox v-model="settings.debugLog"></ui-checkbox>
+                        <ui-checkbox :value="settings.debugLog" @change="onDebugLogChange"></ui-checkbox>
                     </div>
                 </div>
 
@@ -230,15 +239,30 @@
                         <div class="setting-subtitle">Maximum simultaneous client connections allowed</div>
                     </div>
                     <div class="setting-control">
-                        <ui-num-input v-model="settings.maxConnections" :min="1" :max="100" :step="1">
+                        <ui-num-input
+                            :value="settings.maxConnections"
+                            @change="onMaxConnectionsChange"
+                            @confirm="onMaxConnectionsChange"
+                            :min="1"
+                            :max="100"
+                            :step="1"
+                        >
                         </ui-num-input>
                     </div>
                 </div>
             </div>
 
             <div class="card-footer">
-                <button class="pts-btn btn-primary" @click="saveSettings" :disabled="!settingsChanged">
-                    {{ t('save_settings') }}
+                <span v-if="saveStatus" class="save-feedback" :class="saveStatus.ok ? 'is-ok' : 'is-err'">
+                    {{ saveStatus.text }}
+                </span>
+                <button
+                    type="button"
+                    class="pts-btn btn-primary"
+                    @click="saveSettings"
+                    :disabled="isSavingSettings || !settingsChanged"
+                >
+                    {{ isSavingSettings ? t('loading') : (saveJustSucceeded ? ('✓ ' + t('saved')) : t('save_settings')) }}
                 </button>
             </div>
         </section>

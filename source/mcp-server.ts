@@ -74,10 +74,10 @@ export class MCPServer {
         return this.settings;
     }
 
-    public updateSettings(settings: MCPServerSettings): void {
+    public async updateSettings(settings: MCPServerSettings): Promise<void> {
         this.settings = { ...this.settings, ...settings };
         this.runtime.updateSettings(this.settings);
-        this.hubClient.updateConfig({
+        await this.hubClient.updateConfig({
             port: this.settings.port || DEFAULT_HUB_PORTS['3x'],
             requestedProjectId: this.settings.projectId,
             enableDebugLog: this.settings.enableDebugLog
