@@ -102,7 +102,7 @@ export class ProjectTools implements ToolExecutor {
             case 'run':
                 return await this.runProject(args.platform);
             case 'build':
-                return await this.buildProject({ platform: args.buildPlatform, debug: args.debug });
+                return await this.buildProject({ platform: args.platform || args.buildPlatform, debug: args.debug });
             case 'get_info':
                 return await this.getProjectInfo();
             case 'get_settings':
@@ -196,8 +196,9 @@ export class ProjectTools implements ToolExecutor {
             await Editor.Message.request('builder', 'open');
             return {
                 success: true,
-                message: `✅ Build panel opened. Preview functionality requires manual setup for ${platform}.`,
+                message: `Build panel opened. Nothing was started: use preview_start for an in-editor preview, or start the ${platform} build in the panel.`,
                 data: {
+                    started: false,
                     platform,
                     instruction: "Use the build panel to configure and start preview manually"
                 }
@@ -221,9 +222,10 @@ export class ProjectTools implements ToolExecutor {
             await Editor.Message.request('builder', 'open');
             return {
                 success: true,
-                message: `✅ Build panel opened for ${args.platform}. Please configure and start build manually.`,
+                message: `Build panel opened${args.platform ? ` for ${args.platform}` : ''}. The build was NOT started: the editor has no message to start a build, so it must be started in the panel.`,
                 data: {
-                    platform: args.platform,
+                    started: false,
+                    platform: args.platform || null,
                     debug: args.debug,
                     instruction: "Use the build panel to configure and start the build process",
                     buildOptions
@@ -240,7 +242,7 @@ export class ProjectTools implements ToolExecutor {
             path: Editor.Project.path,
             uuid: Editor.Project.uuid,
             version: (Editor.Project as any).version || '1.0.0',
-            cocosVersion: (Editor as any).versions?.cocos || 'Unknown'
+            cocosVersion: (Editor as any).App?.version || (Editor as any).versions?.cocos || 'Unknown'
         };
 
         // Note: 'query-info' API doesn't exist, using 'query-config' instead
@@ -272,10 +274,17 @@ export class ProjectTools implements ToolExecutor {
             assets: 'asset-db'
         };
 
-        const configName = configMap[category] || 'project';
+        void configMap; // project settings all live in the "project" config; a category is a key inside it
 
         try {
-            const settings: any = await Editor.Message.request('project', 'query-config', configName);
+            const all: any = (await Editor.Message.request('project', 'query-config', 'project')) || {};
+            const settings: any = category === 'all' ? all : all[category];
+            if (settings === undefined) {
+                return {
+                    success: false,
+                    error: `Unknown settings category "${category}". Valid categories: all, ${Object.keys(all).filter(k => !k.startsWith('__')).join(', ')}`
+                };
+            }
             return {
                 success: true,
                 message: `✅ ${category} settings retrieved successfully`,
@@ -344,14 +353,19 @@ export class ProjectTools implements ToolExecutor {
             ? Editor.Project.path
             : process.cwd();
         
-        let extPath = projectRoot;
-        if (targetExtension) {
-            if (fs.existsSync(targetExtension)) {
-                extPath = targetExtension;
-            } else {
-                const candidate = path.join(projectRoot, 'extensions', targetExtension);
-                if (fs.existsSync(candidate)) extPath = candidate;
-            }
+        if (!targetExtension) {
+            return { success: false, error: 'extensionName is required (extension folder name under extensions/, or its path)' };
+        }
+        // An unknown name must fail: falling back to the project root would "compile" the game's tsconfig instead
+        let extPath = '';
+        if (path.isAbsolute(targetExtension) && fs.existsSync(targetExtension)) {
+            extPath = targetExtension;
+        } else {
+            const candidate = path.join(projectRoot, 'extensions', targetExtension);
+            if (fs.existsSync(candidate)) extPath = candidate;
+        }
+        if (!extPath) {
+            return { success: false, error: `Extension "${targetExtension}" not found under ${path.join(projectRoot, 'extensions')}` };
         }
 
         const tsconfig = path.join(extPath, 'tsconfig.json');
@@ -405,12 +419,18 @@ export class ProjectTools implements ToolExecutor {
             }
 
             if (typeof Editor !== 'undefined' && Editor.Message) {
-                let pkgPath = extensionName;
-                // If package name supplied, resolve its path
+                let pkgPath = '';
+                // Resolve the package by name or path; the editor silently ignores a path it does not know
                 if (typeof Editor.Package !== 'undefined' && typeof Editor.Package.getPackages === 'function') {
                     const pkgs = Editor.Package.getPackages();
-                    const found = pkgs.find((p: any) => p.name === extensionName || p.path === extensionName);
+                    const wanted = path.normalize(extensionName).toLowerCase();
+                    const found = pkgs.find((p: any) =>
+                        p.name === extensionName || (p.path && path.normalize(p.path).toLowerCase() === wanted)
+                    );
                     if (found && found.path) pkgPath = found.path;
+                }
+                if (!pkgPath) {
+                    return { success: false, error: `Extension "${extensionName}" is not registered in this editor` };
                 }
 
                 const res = await Editor.Message.request('extension', 'reload', pkgPath).catch((err: Error) => ({ error: err.message }));

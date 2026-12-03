@@ -1,5 +1,6 @@
 import { join } from 'path';
 module.paths.push(join(Editor.App.path, 'node_modules'));
+import * as sceneOps from './scene-ops';
 
 export const methods: { [key: string]: (...any: any) => any } = {
     /**
@@ -709,6 +710,27 @@ export const methods: { [key: string]: (...any: any) => any } = {
         } catch (error: any) {
             return { success: false, error: error.message };
         }
+    },
+
+    /**
+     * Deep-update the properties of one component (nested @ccclass objects, assets, node / component references).
+     */
+    async updateComponent(nodeRef: string, componentType: string, properties: any, options: any = {}) {
+        return await sceneOps.updateComponent(nodeRef, componentType, properties, options);
+    },
+
+    /**
+     * Reflection of a registered class: inheritance chain and declared properties.
+     */
+    getClassInfo(className: string, options: any = {}) {
+        return sceneOps.getClassInfo(className, options);
+    },
+
+    /**
+     * Animations and skins of the Spine component on a node.
+     */
+    spineInfo(nodeRef: string) {
+        return sceneOps.spineInfo(nodeRef);
     },
 
     async evalSceneScript(code: string) {

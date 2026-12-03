@@ -25,8 +25,7 @@ export class BrowserTools implements ToolExecutor {
                         },
                         url: {
                             type: 'string',
-                            default: 'http://127.0.0.1:7456',
-                            description: 'Target game preview URL (default: http://127.0.0.1:7456)'
+                            description: 'Target game preview URL. Default: the preview URL of THIS project, asked from its editor'
                         },
                         viewportWidth: {
                             type: 'number',
@@ -187,13 +186,30 @@ export class BrowserTools implements ToolExecutor {
         }
     }
 
+    /**
+     * The URL to open: the one the caller gave, else this project's own preview server.
+     * The port is asked from the editor: 7456 is only the first editor's port.
+     */
+    private async resolvePreviewUrl(explicit: any): Promise<{ url: string } | { error: string }> {
+        if (typeof explicit === 'string' && explicit.trim()) return { url: explicit.trim() };
+        try {
+            const url: any = await Editor.Message.request('preview', 'query-preview-url');
+            if (typeof url === 'string' && url) return { url };
+        } catch {
+            // fall through to the error below
+        }
+        return { error: 'Could not read the preview URL of this project from the editor. Pass url explicitly (see the Preview button of the editor for the port).' };
+    }
+
     private async handleLaunch(args: any): Promise<ToolResponse> {
         try {
+            const target = await this.resolvePreviewUrl(args?.url);
+            if ('error' in target) return { success: false, error: target.error };
             const width = typeof args?.viewportWidth === 'number' ? args.viewportWidth : 1280;
             const height = typeof args?.viewportHeight === 'number' ? args.viewportHeight : 720;
             const status = await this.driver.launch({
                 headless: args?.headless ?? false,
-                url: args?.url || 'http://127.0.0.1:7456',
+                url: target.url,
                 viewport: { width, height },
                 mobile: args?.mobile ?? false,
                 waitForEngine: args?.waitForEngine !== false,
@@ -212,7 +228,9 @@ export class BrowserTools implements ToolExecutor {
 
     private async handleNavigate(args: any): Promise<ToolResponse> {
         try {
-            const url = args?.url || 'http://127.0.0.1:7456';
+            const target = await this.resolvePreviewUrl(args?.url);
+            if ('error' in target) return { success: false, error: target.error };
+            const url = target.url;
             const status = await this.driver.navigate(url, args?.waitForEngine !== false, args?.timeout);
             return {
                 success: true,

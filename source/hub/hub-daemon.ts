@@ -15,11 +15,13 @@ import {
     DEFAULT_IDLE_SHUTDOWN_MS,
     EditorToHubMessage,
     EngineFamily,
+    getHubBuildId,
     getHubDataDir,
     getHubLogPath,
     getHubPipePath,
     getHubRegistryPath,
     HUB_PROTOCOL_VERSION,
+    HUB_TOKEN_HEADER,
     HubRegistryInfo,
     HubToEditorMessage
 } from './protocol';
@@ -30,6 +32,8 @@ interface StreamableSession {
     transport: StreamableHTTPServerTransport;
     server: McpServer;
     scopedProjectId?: string;
+    /** Number of GET /mcp server→client streams currently open for this session. */
+    openStreams: number;
     lastActive: number;
 }
 
@@ -37,6 +41,8 @@ interface SseSession {
     transport: SSEServerTransport;
     server: McpServer;
     scopedProjectId?: string;
+    /** The GET /sse response: the session's server→client stream. */
+    res: http.ServerResponse;
     lastActive: number;
 }
 
@@ -52,6 +58,11 @@ export interface HubDaemonOptions {
 
 const MAX_LOG_SIZE_BYTES = 1024 * 1024; // 1 MB rotation cap on daemon start
 const MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024; // 64 MB cap
+// A session without an open server→client stream cannot be told apart from an abandoned one:
+// keep it long enough for a client that only POSTs once in a while (a work day), then reap it.
+const STREAMLESS_SESSION_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
+// Coalesce bursts of roster changes (several editors (re)connecting at once) into one notification
+const TOOL_LIST_CHANGED_DEBOUNCE_MS = 100;
 
 // Exit codes for startup diagnostics
 export const EXIT_ALREADY_RUNNING = 0;
@@ -68,16 +79,21 @@ export class HubDaemon {
     private sessionCleanupTimer: NodeJS.Timeout | null = null;
     private heartbeatTimer: NodeJS.Timeout | null = null;
     private idleShutdownTimer: NodeJS.Timeout | null = null;
+    private toolListChangedTimer: NodeJS.Timeout | null = null;
     private startedAt: number = Date.now();
     private isShuttingDown: boolean = false;
     private controlToken: string = crypto.randomBytes(24).toString('hex');
+    // Fingerprint of the hub code this process loaded (compared with what registering editors ship)
+    private buildId: string = getHubBuildId();
 
     constructor(opts: HubDaemonOptions) {
         this.opts = opts;
-        this.router = new HubRouter(opts.engineFamily, opts.port, opts.version);
+        this.router = new HubRouter(opts.engineFamily, opts.port, opts.version, this.buildId);
+        // Fired when an editor registers, disconnects, or pushes a new tool list
         this.router.onRosterChanged(() => {
             this.writeRegistryFile();
             this.refreshIdleShutdownTimer();
+            this.scheduleToolListChanged();
         });
     }
 
@@ -103,7 +119,7 @@ export class HubDaemon {
 
     public async start(): Promise<void> {
         this.rotateLogIfNeeded();
-        this.log('INFO', `Starting HubDaemon port=${this.opts.port} pipe=${this.opts.pipePath} idleMs=${this.opts.idleShutdownMs}`);
+        this.log('INFO', `Starting HubDaemon v${this.opts.version} build=${this.buildId || 'unknown'} port=${this.opts.port} pipe=${this.opts.pipePath} idleMs=${this.opts.idleShutdownMs}`);
 
         // Bind HTTP server FIRST so editors polling Named Pipe only see the pipe once HTTP is ready
         try {
@@ -225,6 +241,9 @@ export class HubDaemon {
                     const ed = this.router.registerEditor(conn, msg);
                     registeredKey = ed.key;
                     this.log('INFO', `Registered editor '${ed.assignedProjectId}' (${ed.projectPath}, pid=${ed.pid}, tools=${ed.tools.length})`);
+                    if (ed.versionWarning) {
+                        this.log('WARN', ed.versionWarning);
+                    }
                     break;
                 }
                 case 'tools_updated': {
@@ -305,24 +324,15 @@ export class HubDaemon {
     }
 
     /**
-     * Protect against cross-origin browser CSRF & DNS rebinding attacks while allowing:
-     * - Non-browser MCP clients (no Origin header)
-     * - Electron Cocos Creator Editor panels (Origin: 'null', 'file://', 'app://')
-     * - Local loopback dev tools (http(s)://127.0.0.1, localhost, [::1])
+     * Constant-time check of the X-Hub-Token header against this Hub's control token
+     * (published only in the 0600 registry file, so only local processes of this user know it).
      */
-    private isAllowedOrigin(origin: string | undefined): boolean {
-        if (!origin) return true;
-        const o = origin.trim().toLowerCase();
-        if (o === 'null' || o.startsWith('file://') || o.startsWith('app://') || o.startsWith('vscode-webview://')) {
-            return true;
-        }
-        try {
-            const u = new URL(o);
-            const host = u.hostname.toLowerCase();
-            return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-        } catch {
-            return false;
-        }
+    private isValidControlToken(headerValue: string | string[] | undefined): boolean {
+        const provided = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+        if (typeof provided !== 'string' || !provided) return false;
+        const a = Buffer.from(provided, 'utf8');
+        const b = Buffer.from(this.controlToken, 'utf8');
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
     }
 
     private scopesMatch(a?: string, b?: string): boolean {
@@ -557,19 +567,34 @@ export class HubDaemon {
         }
     }
 
+    /**
+     * Build the MCP `content` array of a tool result.
+     * A screenshot travels once, as an image part: its base64 payload is removed from the JSON
+     * text part (the other `__image` fields such as mimeType/width/height stay). The text part
+     * is compact JSON: indentation only costs tokens on the client side.
+     */
     private formatMcpToolContent(toolResult: any): { content: any[] } {
         const content: any[] = [];
-        const img = (toolResult && toolResult.__image) || (toolResult && toolResult.data && toolResult.data.__image);
+        let textPayload: any = toolResult;
+
+        const topLevelImg = toolResult && toolResult.__image;
+        const img = topLevelImg || (toolResult && toolResult.data && toolResult.data.__image);
         if (img && img.data) {
             content.push({
                 type: 'image',
                 data: img.data,
                 mimeType: img.mimeType || 'image/png'
             });
+            // Shallow copies only: the editor's result object is left untouched
+            const { data: _base64, ...imageMeta } = img;
+            textPayload = topLevelImg
+                ? { ...toolResult, __image: imageMeta }
+                : { ...toolResult, data: { ...toolResult.data, __image: imageMeta } };
         }
+
         content.push({
             type: 'text' as const,
-            text: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult, null, 2)
+            text: typeof textPayload === 'string' ? textPayload : (JSON.stringify(textPayload) ?? 'null')
         });
         return { content };
     }
@@ -605,14 +630,26 @@ export class HubDaemon {
             return;
         }
 
+        // An Origin header means the request was issued by a web page (browser tab, webview, Electron
+        // renderer). This server exposes code-execution tools, so no origin is trusted by its value
+        // ('null', file://, localhost, ... can all be produced by hostile content): a page must prove it
+        // can read this user's Hub registry file by sending the control token. Clients that send no
+        // Origin (MCP clients, curl, Node) are not browsers and are unaffected.
         const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'] : undefined;
-        if (!this.isAllowedOrigin(originHeader)) {
+        const hasOrigin = originHeader !== undefined;
+        // A CORS preflight never carries custom headers: it is answered so that the page can then
+        // send the real request with the token, and it changes no state.
+        const isPreflight = req.method === 'OPTIONS';
+
+        if (hasOrigin && !isPreflight && !this.isValidControlToken(req.headers['x-hub-token'])) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `Forbidden cross-origin request from '${originHeader}'` }));
+            res.end(JSON.stringify({
+                error: `Forbidden: requests carrying an Origin header ('${originHeader}') require a valid ${HUB_TOKEN_HEADER} header`
+            }));
             return;
         }
 
-        // Reflect only validated loopback/editor origins (never wildcard '*')
+        // Reflect the caller's origin (never wildcard '*'): preflight, or request authenticated above
         if (originHeader) {
             res.setHeader('Access-Control-Allow-Origin', originHeader);
             res.setHeader('Vary', 'Origin');
@@ -620,11 +657,11 @@ export class HubDaemon {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
         res.setHeader(
             'Access-Control-Allow-Headers',
-            'Content-Type, Authorization, Accept, X-Requested-With, Mcp-Session-Id, mcp-session-id, Mcp-Protocol-Version, mcp-protocol-version, X-Cocos-Project-Id, X-Cocos-Target, X-Hub-Token'
+            'Content-Type, Authorization, Accept, X-Requested-With, Mcp-Session-Id, mcp-session-id, Mcp-Protocol-Version, mcp-protocol-version, Last-Event-ID, X-Cocos-Project-Id, X-Cocos-Target, X-Hub-Token'
         );
         res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, mcp-session-id');
 
-        if (req.method === 'OPTIONS') {
+        if (isPreflight) {
             res.writeHead(200);
             res.end();
             return;
@@ -708,14 +745,25 @@ export class HubDaemon {
                 transport: 'streamable_http',
                 activeSseSessions: this.sseSessions.size,
                 activeStreamableSessions: this.streamableSessions.size,
+                openStreamableStreams: Array.from(this.streamableSessions.values()).filter(s => s.openStreams > 0).length,
                 connectedEditorCount: roster.length,
                 connectedEditors: roster,
-                version: this.opts.version
+                version: this.opts.version,
+                buildId: this.buildId,
+                // e.g. "Hub (PID 1) runs vX, editor 'p' has vY: restart the hub to load the new code."
+                warnings: this.router.getVersionWarnings()
             }));
             return;
         }
 
-        if ((pathname === '/reload' || pathname === '/api/reload') && (req.method === 'GET' || req.method === 'POST')) {
+        // Hot-reloading tool modules changes editor state: POST only, never over GET
+        // (a GET can be fired by any <img>/link without an Origin header or a preflight).
+        if (pathname === '/reload' || pathname === '/api/reload') {
+            if (req.method !== 'POST') {
+                res.writeHead(405, { 'Allow': 'POST, OPTIONS', 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: `Method Not Allowed. Use POST for ${pathname} endpoint` }));
+                return;
+            }
             const target = (parsedUrl.query.projectId as string) || this.extractHeaderTarget(req.headers);
             const result = await this.router.executeEditorListTool({ action: 'reload', projectId: target });
             res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json' });
@@ -724,8 +772,8 @@ export class HubDaemon {
         }
 
         if (pathname === '/hub/shutdown' && req.method === 'POST') {
-            const providedToken = String(req.headers['x-hub-token'] || '');
-            if (!providedToken || providedToken !== this.controlToken) {
+            // Always token-protected, with or without an Origin header
+            if (!this.isValidControlToken(req.headers['x-hub-token'])) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: 'Forbidden: missing or invalid X-Hub-Token' }));
                 return;
@@ -767,11 +815,15 @@ export class HubDaemon {
                 transport,
                 server,
                 scopedProjectId,
+                res,
                 lastActive: Date.now()
             });
+            // A live client session keeps the Hub up even with no editor connected
+            this.refreshIdleShutdownTimer();
 
             transport.onclose = () => {
                 this.sseSessions.delete(sessionId);
+                this.refreshIdleShutdownTimer();
             };
 
             await server.connect(transport);
@@ -839,7 +891,23 @@ export class HubDaemon {
                 return;
             }
             session.lastActive = Date.now();
-            await session.transport.handleRequest(req, res);
+            // Track the server→client stream: while it is open the session is in use (never reaped)
+            // and it receives notifications such as tools/list_changed.
+            session.openStreams++;
+            let released = false;
+            const release = () => {
+                if (released) return;
+                released = true;
+                session.openStreams = Math.max(0, session.openStreams - 1);
+                session.lastActive = Date.now();
+            };
+            res.once('close', release);
+            try {
+                await session.transport.handleRequest(req, res);
+            } catch (err) {
+                release();
+                throw err;
+            }
             return;
         }
 
@@ -863,6 +931,7 @@ export class HubDaemon {
             }
             try { await session.transport.close(); } catch {}
             this.streamableSessions.delete(sessionId);
+            this.refreshIdleShutdownTimer();
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: true, message: `Session ${sessionId} closed` }));
             return;
@@ -947,14 +1016,18 @@ export class HubDaemon {
                             transport,
                             server,
                             scopedProjectId,
+                            openStreams: 0,
                             lastActive: Date.now()
                         });
+                        // A live client session keeps the Hub up even with no editor connected
+                        this.refreshIdleShutdownTimer();
                     }
                 });
 
                 transport.onclose = () => {
                     if (initializedId) {
                         this.streamableSessions.delete(initializedId);
+                        this.refreshIdleShutdownTimer();
                     }
                 };
 
@@ -964,6 +1037,7 @@ export class HubDaemon {
             } catch (initErr: any) {
                 if (initializedId) {
                     this.streamableSessions.delete(initializedId);
+                    this.refreshIdleShutdownTimer();
                 }
                 if (res.headersSent) {
                     return;
@@ -1181,34 +1255,59 @@ export class HubDaemon {
         }
     }
 
+    /**
+     * Reap abandoned client sessions.
+     * - A session whose server→client stream is open is in use, however long it has been silent
+     *   (an agent may think for an hour between two tool calls): never dropped here.
+     * - A session without a stream is dropped after STREAMLESS_SESSION_MAX_IDLE_MS without a request.
+     */
     private cleanupStaleSessions(): void {
         const now = Date.now();
-        const MAX_IDLE_MS = 30 * 60 * 1000;
-        for (const [id, session] of this.streamableSessions.entries()) {
-            if (now - session.lastActive > MAX_IDLE_MS) {
-                try { session.transport.close(); } catch {}
+        for (const [id, session] of Array.from(this.streamableSessions.entries())) {
+            if (session.openStreams > 0) continue;
+            if (now - session.lastActive > STREAMLESS_SESSION_MAX_IDLE_MS) {
                 this.streamableSessions.delete(id);
+                Promise.resolve().then(() => session.transport.close()).catch(() => {});
             }
         }
-        for (const [id, session] of this.sseSessions.entries()) {
-            if (now - session.lastActive > MAX_IDLE_MS) {
-                try { session.transport.close(); } catch {}
-                this.sseSessions.delete(id);
-            }
+        for (const [id, session] of Array.from(this.sseSessions.entries())) {
+            // An SSE session IS its stream; transport.onclose removes it when the client goes away.
+            // Only entries whose response is already gone (missed close event) are left to reap.
+            if (!session.res.destroyed && !session.res.writableEnded) continue;
+            this.sseSessions.delete(id);
+            Promise.resolve().then(() => session.transport.close()).catch(() => {});
         }
+        this.refreshIdleShutdownTimer();
     }
 
+    private getClientSessionCount(): number {
+        return this.streamableSessions.size + this.sseSessions.size;
+    }
+
+    /**
+     * (Re)arm the idle auto-shutdown. The Hub only exits after `idleShutdownMs` with no editor
+     * AND no MCP client session: a client must keep getting a clear "no editor connected" answer
+     * (not a refused connection) while its editor is closed or restarting.
+     * Call whenever the editor roster or the set of client sessions changes.
+     */
     private refreshIdleShutdownTimer(): void {
         if (this.idleShutdownTimer) {
             clearTimeout(this.idleShutdownTimer);
             this.idleShutdownTimer = null;
         }
+        if (this.isShuttingDown) return;
         if (this.opts.idleShutdownMs <= 0) return;
         if (this.router.getEditorCount() > 0) return;
+        if (this.getClientSessionCount() > 0) return;
 
         this.idleShutdownTimer = setTimeout(() => {
-            if (this.router.getEditorCount() === 0 && this.router.getInFlightRpcCount() === 0) {
-                this.log('INFO', `No editors connected for ${this.opts.idleShutdownMs}ms; exiting cleanly.`);
+            this.idleShutdownTimer = null;
+            if (
+                this.router.getEditorCount() === 0 &&
+                this.getClientSessionCount() === 0 &&
+                this.router.getInFlightRpcCount() === 0
+            ) {
+                this.log('INFO', `No editors and no MCP client sessions for ${this.opts.idleShutdownMs}ms; exiting cleanly.`);
                 this.shutdown('Idle auto-shutdown');
             } else {
                 this.refreshIdleShutdownTimer();
@@ -1216,14 +1315,49 @@ export class HubDaemon {
         }, this.opts.idleShutdownMs);
     }
 
+    /**
+     * Announce `notifications/tools/list_changed` (declared in the server capabilities) shortly
+     * after the aggregated tool list may have changed.
+     */
+    private scheduleToolListChanged(): void {
+        if (this.toolListChangedTimer || this.isShuttingDown) return;
+        this.toolListChangedTimer = setTimeout(() => {
+            this.toolListChangedTimer = null;
+            this.broadcastToolListChanged();
+        }, TOOL_LIST_CHANGED_DEBOUNCE_MS);
+    }
+
+    /**
+     * Send the notification to every initialized session that has a server→client stream:
+     * legacy SSE sessions (the GET /sse response) and streamable-HTTP sessions with an open GET /mcp
+     * stream. It goes through each session's own MCP server, so the transport frames it.
+     */
+    private broadcastToolListChanged(): void {
+        const notify = (server: McpServer, label: string) => {
+            // Never notify before the client's `initialize` request (MCP lifecycle)
+            if (!server.server.getClientCapabilities()) return;
+            server.server.sendToolListChanged().catch((err: any) => {
+                this.log('WARN', `tools/list_changed not delivered to ${label}: ${err?.message || err}`);
+            });
+        };
+
+        for (const [id, session] of this.streamableSessions.entries()) {
+            if (session.openStreams > 0) notify(session.server, `streamable session ${id}`);
+        }
+        for (const [id, session] of this.sseSessions.entries()) {
+            if (!session.res.destroyed && !session.res.writableEnded) notify(session.server, `SSE session ${id}`);
+        }
+    }
+
     private writeRegistryFile(): void {
-        const info: HubRegistryInfo & { controlToken?: string } = {
+        const info: HubRegistryInfo = {
             protocolVersion: HUB_PROTOCOL_VERSION,
             engineFamily: this.opts.engineFamily,
             hubPid: process.pid,
             port: this.opts.port,
             pipePath: this.opts.pipePath,
             version: this.opts.version,
+            buildId: this.buildId,
             entryPath: __filename,
             startedAt: this.startedAt,
             updatedAt: Date.now(),
@@ -1259,6 +1393,7 @@ export class HubDaemon {
         if (this.sessionCleanupTimer) clearInterval(this.sessionCleanupTimer);
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
         if (this.idleShutdownTimer) clearTimeout(this.idleShutdownTimer);
+        if (this.toolListChangedTimer) clearTimeout(this.toolListChangedTimer);
 
         this.router.closeAll(reason);
 

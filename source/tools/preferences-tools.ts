@@ -211,14 +211,17 @@ export class PreferencesTools implements ToolExecutor {
         }
 
         const trimmedCategory = category.trim();
-        const requestArgs = [trimmedCategory];
-        if (path && typeof path === 'string' && path.trim().length > 0) {
-            requestArgs.push(path.trim());
-        }
-        requestArgs.push(scope);
+        const key = path && typeof path === 'string' && path.trim().length > 0 ? path.trim() : undefined;
+        const requestArgs = [trimmedCategory, key, scope];
 
         try {
             const config = await (Editor.Message.request as any)('preferences', 'query-config', ...requestArgs);
+            if (config === undefined || config === null) {
+                return {
+                    success: false,
+                    error: `No preference found for category "${trimmedCategory}"${key ? ` and key "${key}"` : ''}. A category is the name of a registered package (e.g. "general", "engine", "builder").`
+                };
+            }
             return {
                 success: true,
                 message: `✅ Configuration retrieved for ${trimmedCategory}${path ? `.${path.trim()}` : ''}`,

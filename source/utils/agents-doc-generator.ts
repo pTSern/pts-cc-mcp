@@ -15,9 +15,39 @@ function getCurrentProjectDocMeta(): { port: number; projectId: string; projectP
     return { port, projectId, projectPath };
 }
 
+/**
+ * The cheatsheet rows are built from the schemas the server really advertises, so this document cannot
+ * drift away from the tools (it used to list actions that did not exist).
+ */
+function buildToolTableRows(): string {
+    let tools: any[] = [];
+    try {
+        // Required lazily: the dispatcher's tool classes import this module
+        const { IntentDispatcher } = require('../tools/intent-dispatcher');
+        tools = new IntentDispatcher({}).getIntentTools();
+    } catch (err) {
+        console.warn('[pTS MCP] Could not read the tool schemas for the documentation:', err);
+    }
+
+    const PIPE = '\\|'; // a pipe inside a markdown table cell
+    const cell = (text: string) => String(text).split('|').join(PIPE).split('\n').join(' ').trim();
+    const rows: string[] = [
+        `| **\`editor_list\`** | \`action: "list" ${PIPE} "ping" ${PIPE} "reload"\`, \`projectId\` | ` + 'Lists the Cocos 3.x editors connected to the Hub (project id, path, active scene, scoped URL), pings one, or hot-reloads the tool modules. |'
+    ];
+    for (const tool of tools) {
+        const props: Record<string, any> = tool?.inputSchema?.properties || {};
+        const actions: string[] = Array.isArray(props.action?.enum) ? props.action.enum : [];
+        const params = Object.keys(props).filter(name => name !== 'action');
+        const shown = params.slice(0, 8).map(name => `\`${name}\``).join(', ') + (params.length > 8 ? ', …' : '');
+        const actionText = actions.length > 0 ? `\`action: ${actions.map(action => `"${action}"`).join(` ${PIPE} `)}\`` : '';
+        rows.push(`| **\`${tool.name}\`** | ${[actionText, shown].filter(Boolean).join(', ')} | ${cell(tool.description || '')} |`);
+    }
+    return rows.join('\n');
+}
+
 export const MCP_DOC_NOTICE = `> [!IMPORTANT]
 > **AI Agent Self-Check Instruction (Mandatory)**:
-> Check if this \`AGENTS.md\` file contains the complete explanation of the \`pts-cc-mcp\` tools (all 18 Unified Intent APIs, parameters, and workflows).
+> Check if this \`AGENTS.md\` file contains the complete explanation of the \`pts-cc-mcp\` tools (the Unified Intent API table, parameters, and workflows).
 > - **If YES (Already Present)**: Proceed directly with your tasks using the MCP tools as documented below.
 > - **If NO (Missing or Incomplete)**: Call the MCP tool \`knowledge_query(action="get_mcp_guide")\` to fetch the complete MCP tools explanation, and write/append it to this \`AGENTS.md\` file immediately before proceeding!`;
 
@@ -44,27 +74,7 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 
 | Intent Tool | Key Arguments | Purpose & Best Practice |
 | :--- | :--- | :--- |
-| **\`editor_list\`** | \`action: "list" \\| "ping" \\| "reload"\`, \`projectId\` | Multi-project Hub router discovery: lists all connected Cocos 3.x editors, active scenes, paths, and scoped URLs. |
-| **\`scene_manage\`** | \`action: "get_current" \\| "hierarchy" \\| "inspect" \\| "open" \\| "save" \\| "create" \\| "inspect_headless" \\| "edit_headless"\`, \`scenePath\`, \`targetFile\`, \`chain\` | Scene lifecycle, full tree inspection, scene scripts, and direct fs headless scene inspection/editing. |
-| **\`node_manage\`** | \`action: "query" \\| "create" \\| "delete" \\| "duplicate" \\| "transform" \\| "reparent" \\| "find_nodes" \\| "find_nodes_headless" \\| "create_headless" \\| "delete_headless" \\| "transform_headless" \\| "reparent_headless" \\| "edit_headless"\`, \`targetFile\`, \`nodeUuid\`, \`nodePath\`, \`position\`, \`size\` | Universal node search, creation, transform, hierarchy manipulation, and direct fs headless editing. |
-| **\`component_manage\`** | \`action: "add" \\| "remove" \\| "get" \\| "update" \\| "bind_event" \\| "query_class_info" \\| "add_headless" \\| "remove_headless" \\| "update_headless" \\| "edit_headless"\`, \`targetFile\`, \`nodeUuid\`, \`nodePath\`, \`componentType\`, \`properties\` | Add/remove components, deep property updates with auto-save, click binding, @ccclass reflection, and direct fs headless component authoring. |
-| **\`prefab_manage\`** | \`action: "list" \\| "info" \\| "validate" \\| "enter" \\| "exit" \\| "save" \\| "instantiate" \\| "atomic_edit" \\| "diff" \\| "inspect_headless" \\| "batch_edit_headless" \\| "edit_headless"\`, \`prefabPath\`, \`targetFile\`, \`files\`, \`operations\` | Complete prefab lifecycle, non-destructive editing sessions, atomic batch edits, headless diff, offline inspection, and batch headless edits. |
-| **\`ui_builder\`** | \`action: "build_tree" \\| "create_dialog" \\| "create_button" \\| "create_list" \\| "build_tree_headless"\`, \`targetFile\`, \`tree\`, \`parent\` | Declarative 1-shot UI generation with auto-UITransform, Widget constraints, Layouts, and headless disk output. |
-| **\`anim_manage\`** | \`action: "clip_inspect" \\| "clip_create" \\| "clip_add_track" \\| "clip_add_keyframe" \\| "clip_apply_preset" \\| "slice_fbx" \\| "graph_inspect"\`, \`animPath\`, \`property\`, \`time\`, \`value\` | Timeline AnimationClip editing, property curves, easing modes, animation events, presets, FBX slicing, and AnimGraph state machines. |
-| **\`asset_manage\`** | \`action: "query" \\| "resolve" \\| "import" \\| "delete" \\| "dependencies" \\| "trace_references" \\| "repair_broken_references"\`, \`folder\`, \`assetPath\`, \`target\`, \`replacementMap\` | Asset discovery, dependency inspection, smart sub-asset resolution (\`@spriteFrame\`, \`@texture\`), bidirectional reference tracing, and broken GUID auto-healing. |
-| **\`knowledge_query\`** | \`action: "query_component" \\| "query_rules" \\| "query_layout_patterns" \\| "get_mcp_guide" \\| "list_topics"\`, \`className\`, \`topic\` | Offline architecture reference for components, coordinates, rules, and live MCP documentation. |
-| **\`validation_manage\`**| \`action: "check_scene" \\| "check_assets" \\| "check_viewport" \\| "check_physics" \\| "capture_snapshot" \\| "diff_snapshot" \\| "list_snapshots" \\| "restore_snapshot"\`, \`threshold\`, \`tag\`, \`target\` | Automated audit for missing UITransforms, corrupt assets, out-of-bounds nodes, disabled physics contact listeners, and visual snapshot regression diffing. |
-| **\`batch_execute\`** | \`operations: [{ tool, args }]\`, \`autoSave: true\` | In-process atomic batch execution running multiple operations in a single IPC transaction. |
-| **\`project_manage\`** | \`action: "get_info" \\| "build" \\| "run" \\| "compile_watch"\` | Build settings, preview server control, and TypeScript compilation watcher. |
-| **\`scene_view_control\`**| \`action: "camera_focus" \\| "camera_view" \\| "grid_toggle" \\| "gizmo_mode"\`, \`nodeUuid\`, \`viewMode\` | Viewport camera manipulation and editor overlays. |
-| **\`spine_manage\`** | \`action: "setup_rig" \\| "query_animations" \\| "set_animation"\`, \`nodeUuid\`, \`spineAssetPath\`, \`defaultAnimation\` | Rapid one-call Spine skeleton or FastSpine rig setup. |
-| **\`debug_manage\`** | \`action: "get_logs" \\| "search_logs" \\| "get_stats" \\| "profiler_snapshot"\` | Editor console monitoring, performance telemetry, and live runtime FPS/draw call profiler snapshots with memory metrics. |
-| **\`preferences_manage\`** | \`action: "open_panel" \\| "get_config" \\| "set_config" \\| "reset_config"\`, \`category\`, \`path\`, \`value\` | Editor preferences and configuration management. |
-| **\`broadcast_manage\`** | \`action: "subscribe" \\| "emit" \\| "history" \\| "clear"\`, \`channel\`, \`data\` | Editor/Scene broadcast event bus for pub/sub telemetry. |
-| **\`nexus_manage\`** | \`action: "get_tree_graph" \\| "list_scenes" \\| "list_workflows" \\| "scan_network" \\| "query_event" \\| "generate_html" \\| "batch_query"\`, \`type\`, \`target\`, \`folder\`, \`pattern\` | Tree graph query engine for scene node hierarchies with workflows, function execution pipelines, and mass multi-prefab property queries. |
-| **\`browser_manage\`** | \`action: "status" \\| "launch" \\| "navigate" \\| "tap" \\| "swipe" \\| "tap_node" \\| "swipe_nodes" \\| "load_scene" \\| "eval" \\| "screenshot" \\| "get_logs" \\| "close"\`, \`url\`, \`nodePath\`, \`startNode\`, \`endNode\`, \`scene\` | End-to-end automated browser game testing with Playwright Chromium: smart node-based taps/swipes, scene loading, JS eval, and telemetry. |
-| **\`ecs_manage\`** | \`action: "get_schema" \\| "list_engine_types" \\| "create_component" \\| "update_component" \\| "remove_component" \\| "create_world" \\| "update_world" \\| "remove_world" \\| "regenerate"\`, \`name\`, \`props\`, \`components\`, \`max_entities\`, \`auto_boost\`, \`event_mode\`, \`events\` | Headless pTS-ECS schema manager (auto-enabled when \`pts-ecs\` extension is installed): create/update/remove ECS components & worlds, configure typed world events, and regenerate \`_$secret\` plugins & \`.d.ts\` directly without opening the UI panel. |
-| **\`pts_asset_manage\`** | \`action: "list_classes" \\| "list" \\| "inspect" \\| "create" \\| "register" \\| "update" \\| "verify" \\| "delete" \\| "refresh_inspector"\`, \`targetFile\`, \`className\`, \`values\`, \`set\`, \`remove\`, \`isLazy\`, \`isForceLazy\` | Headless pTS Asset (\`.pts\`) manager (auto-enabled only when \`pts-asset\` extension is installed): list/inspect/create/register/update/verify/delete \`.pts\` assets directly on disk, sync \`.meta\` & \`_lazy.prefab\`, and refresh the pTS Inspector if currently watching. |
+${buildToolTableRows()}
 
 ---
 
@@ -83,12 +93,12 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 ### 4. Standard MCP Workflows
 
 #### A. Inspecting Scene or Prefab Graph
-* Use \`scene_manage(action="inspect")\` to inspect scene hierarchy, components, and properties in formatted JSON or Markdown trees.
+* Use \`scene_manage(action="inspect")\` to read the saved scene file as a tree (add \`includeProperties=true\` for property values; unsaved edits are not included).
 * Use \`scene_manage(action="hierarchy", includeComponents=true)\` to list live nodes in the active scene or open prefab.
 
 #### B. Modifying Components in Active Scene
 * Use \`component_manage(action="update")\` for deep property updates (\`config.sid\`, \`config.data\`), nested \`@ccclass\` object instantiation, and asset arrays (\`onUpdates\`, \`onChanged\`).
-* Use \`scene_manage(action="save")\` to persist scene changes.
+* Changes stay unsaved until \`scene_manage(action="save")\` (or \`autoSave=true\` on the call).
 
 #### C. Modifying Components / Nodes in Prefabs
 * **If Prefab is currently open / being inspected:**
@@ -111,8 +121,8 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 
 #### F. Timeline Keyframe Animation & FBX Slicing
 * Author \`.anim\` clips with property curves: \`anim_manage(action="clip_create", animPath="db://assets/anims/fade.anim", tracks=[...])\`.
-* Apply motion presets: \`anim_manage(action="clip_apply_preset", animPath="db://assets/anims/btn_pop.anim", preset="bounce_pop")\`.
-* Slice multi-take FBX models: \`anim_manage(action="slice_fbx", fbxPath="db://assets/models/char.fbx", takes=[...])\`.
+* Apply motion presets: \`anim_manage(action="clip_apply_preset", animPath="db://assets/anims/btn_pop.anim", presetName="bounce_pop")\`.
+* Slice multi-take FBX models: \`anim_manage(action="slice_fbx", fbxMetaPath="db://assets/models/char.fbx", animations=[...])\`.
 
 #### G. Scene & Asset Diagnostics & Regression Diffing
 * Capture baseline scene snapshot before modifications: \`validation_manage(action="capture_snapshot", tag="PreEdit")\`.
@@ -132,7 +142,7 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
   \`nexus_manage(action="query_event", eventNameOrUuid="Event.UI.onOpenHomeScreen.json")\`.
 
 #### I. Automated Browser Gameplay Testing (Playwright Chromium)
-* Launch preview browser and wait for Cocos engine: \`browser_manage(action="launch", url="http://127.0.0.1:7456")\`.
+* Launch preview browser and wait for Cocos engine: \`browser_manage(action="launch")\` (the URL defaults to the preview server of this project).
 * Tap UI button or canvas position: \`browser_manage(action="tap", x=640, y=360)\`.
 * Tap UI node via world/screen conversion: \`browser_manage(action="tap_node", nodePath="Canvas/StartBtn")\`.
 * Perform swipe between two nodes: \`browser_manage(action="swipe_nodes", startNode=".../BlockA", endNode=".../BlockB")\`.
@@ -158,7 +168,7 @@ Before performing any manual file editing on \`.scene\` or \`.prefab\` assets:
 * Create node headlessly: \`node_manage(targetFile="db://assets/scenes/Game.scene", action="create_headless", name="Enemy", parentPath="Canvas", position={x: 100, y: 50})\`.
 * Add component headlessly: \`component_manage(targetFile="db://assets/scenes/Game.scene", nodePath="Canvas/Enemy", action="add_headless", componentType="cc.RigidBody2D", properties={enabledContactListener: true})\`.
 * Update component headlessly: \`component_manage(targetFile="db://assets/prefabs/Hero.prefab", nodePath="Weapon", action="update_headless", componentType="WeaponController", properties={damage: 100})\`.
-* Execute chain of operations in 1 atomic pass: \`scene_manage(action="edit_headless", scenePath="db://assets/scenes/Game.scene", chain=[{ action: "create_node", name: "Star", parentPath: "Canvas" }, { action: "add_component", nodePath: "Canvas/Star", componentType: "cc.Sprite" }])\`.
+* Execute a chain of operations as one all-or-nothing write (a failed step writes nothing): \`scene_manage(action="edit_headless", scenePath="db://assets/scenes/Game.scene", chain=[{ action: "create_node", name: "Star", parentPath: "Canvas" }, { action: "add_component", nodePath: "Canvas/Star", componentType: "cc.Sprite" }])\`.
 * Build complete UI tree headlessly: \`ui_builder(action="build_tree_headless", targetFile="db://assets/scenes/Game.scene", parent="Canvas", tree={...})\`.
 `;
 }

@@ -88,6 +88,14 @@ export class MCPServer {
         return this.hubClient.getState().roster;
     }
 
+    /**
+     * Hub control token for the extension's own panel: its fetch() calls carry an Origin header,
+     * which the Hub only accepts together with this token (X-Hub-Token).
+     */
+    public getHubControlToken(): string {
+        return this.hubClient.getHubControlToken();
+    }
+
     public getStatus(): ServerStatus {
         const hubState = this.hubClient.getState();
         return {

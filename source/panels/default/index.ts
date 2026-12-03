@@ -276,6 +276,10 @@ module.exports = Editor.Panel.define({
                     const copyScopedSuccess = ref(false);
                     const pingStatus = ref<string | null>(null);
                     const searchQuery = ref('');
+                    // Hub control token (from the main process): a panel fetch() carries an Origin header,
+                    // which the Hub only accepts together with X-Hub-Token
+                    let hubToken = '';
+                    const hubAuthHeaders = (): Record<string, string> => (hubToken ? { 'X-Hub-Token': hubToken } : {});
 
                     const settings = ref<ServerSettings>({
                         port: 3121,
@@ -368,7 +372,7 @@ module.exports = Editor.Panel.define({
                         pingStatus.value = '...';
                         try {
                             const port = settings.value.port || 3121;
-                            const res = await fetch(`http://127.0.0.1:${port}/health`);
+                            const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: hubAuthHeaders() });
                             if (res.ok) {
                                 const data = await res.json();
                                 const edCount = data.connectedEditorCount ?? 1;
@@ -626,6 +630,7 @@ module.exports = Editor.Panel.define({
 
                     const applyServerStatus = (result: any) => {
                         if (!result) return;
+                        if (typeof result.hubToken === 'string') hubToken = result.hubToken;
                         serverRunning.value = Boolean(result.running);
                         serverConnecting.value = Boolean(result.connecting);
                         connectedClients.value = result.clients || (Array.isArray(result.connectedEditors) ? result.connectedEditors.length : 0);
@@ -746,7 +751,8 @@ module.exports = Editor.Panel.define({
                                 method: 'POST',
                                 headers: {
                                     'Content-Type': 'application/json',
-                                    'Accept': 'application/json'
+                                    'Accept': 'application/json',
+                                    ...hubAuthHeaders()
                                 },
                                 body: JSON.stringify(rpcBody)
                             });

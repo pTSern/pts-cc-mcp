@@ -5,6 +5,7 @@ import { sanitizeJsonSchemaForGemini } from '../utils/schema-compat';
 import {
     ConnectedEditorSummary,
     DEFAULT_RPC_TIMEOUT_MS,
+    describeHubVersionMismatch,
     EditorRegisterMessage,
     EditorRpcResponseMessage,
     EditorToHubMessage,
@@ -28,6 +29,10 @@ export interface RegisteredEditor {
     engineFamily: EngineFamily;
     engineVersion: string;
     extensionVersion: string;
+    /** Hub code fingerprint reported by the editor ('' when the editor did not send one). */
+    hubBuildId: string;
+    /** Set when this editor's extension code differs from the code the Hub is running. */
+    versionWarning: string | null;
     pid: number;
     activeScene?: string;
     tools: ToolDefinition[];
@@ -55,14 +60,16 @@ export class HubRouter {
     private engineFamily: EngineFamily;
     private hubPort: number;
     private hubVersion: string;
+    private hubBuildId: string;
     private editors: Map<string, RegisteredEditor> = new Map();
     private pendingRpcs: Map<string, PendingRpc> = new Map();
     private onRosterChangedCallbacks: Array<() => void> = [];
 
-    constructor(engineFamily: EngineFamily, hubPort: number, hubVersion: string) {
+    constructor(engineFamily: EngineFamily, hubPort: number, hubVersion: string, hubBuildId: string = '') {
         this.engineFamily = engineFamily;
         this.hubPort = hubPort;
         this.hubVersion = hubVersion;
+        this.hubBuildId = hubBuildId;
     }
 
     public onRosterChanged(cb: () => void): void {
@@ -104,6 +111,18 @@ export class HubRouter {
         }
         list.sort((a, b) => a.connectedAt - b.connectedAt);
         return list;
+    }
+
+    /**
+     * One line per connected editor whose extension code differs from the code this Hub runs
+     * (a detached Hub keeps the code it was started with until it is restarted).
+     */
+    public getVersionWarnings(): string[] {
+        const warnings: string[] = [];
+        for (const ed of this.editors.values()) {
+            if (ed.versionWarning) warnings.push(ed.versionWarning);
+        }
+        return warnings;
     }
 
     public registerEditor(
@@ -150,6 +169,13 @@ export class HubRouter {
             ? msg.capabilities
             : tools.map(t => t.name);
 
+        const extensionVersion = msg.extensionVersion || '0.0.0';
+        const editorHubBuildId = typeof msg.hubBuildId === 'string' ? msg.hubBuildId : '';
+        const versionWarning = describeHubVersionMismatch(
+            { version: this.hubVersion, buildId: this.hubBuildId, pid: process.pid },
+            { version: extensionVersion, buildId: editorHubBuildId, label: assignedId }
+        );
+
         const now = Date.now();
         const editor: RegisteredEditor = {
             key,
@@ -160,7 +186,9 @@ export class HubRouter {
             projectUuid: msg.projectUuid || '',
             engineFamily: msg.engineFamily || this.engineFamily,
             engineVersion: msg.engineVersion || 'unknown',
-            extensionVersion: msg.extensionVersion || '0.0.0',
+            extensionVersion,
+            hubBuildId: editorHubBuildId,
+            versionWarning,
             pid: msg.pid || 0,
             activeScene: msg.activeScene,
             tools,
@@ -181,6 +209,7 @@ export class HubRouter {
             hubPid: process.pid,
             hubPort: this.hubPort,
             hubVersion: this.hubVersion,
+            hubBuildId: this.hubBuildId,
             baseUrl,
             scopedUrl,
             roster: this.getRoster()
@@ -511,10 +540,12 @@ export class HubRouter {
                 hubPid: process.pid,
                 hubPort: this.hubPort,
                 hubVersion: this.hubVersion,
+                hubBuildId: this.hubBuildId,
                 baseUrl: `http://127.0.0.1:${this.hubPort}/mcp`,
                 scopedSessionProjectId: scopedProjectId || null,
                 editorCount: roster.length,
-                editors: roster
+                editors: roster,
+                warnings: this.getVersionWarnings()
             }
         };
     }

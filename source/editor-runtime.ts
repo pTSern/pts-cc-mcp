@@ -69,7 +69,10 @@ export class EditorToolRuntime {
             if (Editor.Project?.uuid) {
                 projectUuid = Editor.Project.uuid;
             }
-            if (Editor.versions?.editor) {
+            if (Editor.App?.version) {
+                // Editor.versions has no "editor" entry in 3.8; the editor version lives on Editor.App
+                engineVersion = String(Editor.App.version);
+            } else if (Editor.versions?.editor) {
                 engineVersion = String(Editor.versions.editor);
             } else if (Editor.versions?.cocos) {
                 engineVersion = String(Editor.versions.cocos);
@@ -177,12 +180,30 @@ export class EditorToolRuntime {
             if (!this.enabledTools || this.enabledTools.length === 0) {
                 this.toolsList = [...intentTools];
             } else {
-                const enabledNames = new Set(this.enabledTools.map(t => t.name || `${t.category}_${t.name}`));
+                // The enable list holds legacy names ("node_create", category "node"); an intent tool is listed
+                // when its own name, or the legacy category it is built on, is enabled.
+                const enabledNames = new Set<string>();
+                for (const t of this.enabledTools) {
+                    if (t?.name) enabledNames.add(String(t.name));
+                    if (t?.category) enabledNames.add(String(t.category));
+                    if (t?.category && t?.name) enabledNames.add(`${t.category}_${t.name}`);
+                }
+                // Intent tools whose name does not start with their legacy category
+                const categoryOf: Record<string, string[]> = {
+                    batch_execute: ['batch'],
+                    anim_manage: ['animation', 'animgraph'],
+                    asset_manage: ['asset', 'assetAdvanced'],
+                    ui_builder: ['ui', 'uiBuilder'],
+                    scene_view_control: ['scene', 'sceneView', 'referenceImage'],
+                    knowledge_query: ['knowledge'],
+                    pts_asset_manage: ['pts', 'ptsAsset'],
+                    spine_manage: ['spine', 'component']
+                };
                 this.toolsList = intentTools.filter(tool => {
                     if (enabledNames.has(tool.name)) return true;
-                    const baseCategory = tool.name.split('_')[0];
+                    const categories = categoryOf[tool.name] || [tool.name.split('_')[0]];
                     for (const en of enabledNames) {
-                        if (en.startsWith(baseCategory) || en.startsWith(tool.name)) return true;
+                        if (categories.some(category => en === category || en.startsWith(`${category}_`))) return true;
                     }
                     return false;
                 });

@@ -34,7 +34,8 @@ export function readSettings(): MCPServerSettings {
     } catch (e) {
         console.error('Failed to read settings:', e);
     }
-    return DEFAULT_SETTINGS;
+    // A copy: callers change the object they get
+    return { ...DEFAULT_SETTINGS, allowedOrigins: [...DEFAULT_SETTINGS.allowedOrigins] };
 }
 
 export function saveSettings(settings: MCPServerSettings): void {

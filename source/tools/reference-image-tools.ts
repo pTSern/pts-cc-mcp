@@ -436,6 +436,32 @@ export class ReferenceImageTools implements ToolExecutor {
     }
 
     // New handler methods for optimized tools
+    /**
+     * scene_view_control(action="reference_image"):
+     *  - clear: true            -> remove the current reference image
+     *  - imagePath              -> add / switch to that image (optionally with opacity)
+     *  - opacity only           -> change the opacity of the current image
+     *  - no parameters          -> return the current reference image
+     */
+    public async handleReferenceImageControl(args: any): Promise<ToolResponse> {
+        if (args?.clear === true) {
+            return await this.clearAllReferenceImages();
+        }
+        const imagePath = typeof args?.imagePath === 'string' ? args.imagePath.trim() : '';
+        const hasOpacity = typeof args?.opacity === 'number' && Number.isFinite(args.opacity);
+
+        if (imagePath) {
+            const added = await this.addReferenceImage([imagePath]);
+            if (!added.success || !hasOpacity) return added;
+            const opacity = await this.setReferenceImageOpacity(args.opacity);
+            return opacity.success ? { ...added, data: { ...(added.data || {}), opacity: args.opacity } } : opacity;
+        }
+        if (hasOpacity) {
+            return await this.setReferenceImageOpacity(args.opacity);
+        }
+        return await this.queryCurrentReferenceImage();
+    }
+
     private async handleImageManagement(args: any): Promise<ToolResponse> {
         const { action } = args;
         

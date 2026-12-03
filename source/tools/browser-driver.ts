@@ -134,8 +134,11 @@ export class BrowserTestingDriver {
             });
         });
 
-        const targetUrl = options.url || 'http://127.0.0.1:7456';
-        await this.navigate(targetUrl, options.waitForEngine !== false, options.timeout || 30000);
+        // No built-in default: with two editors open, a fixed port is somebody else's game
+        if (!options.url) {
+            throw new Error('A preview URL is required to launch the browser');
+        }
+        await this.navigate(options.url, options.waitForEngine !== false, options.timeout || 30000);
 
         return await this.getStatus();
     }
@@ -145,6 +148,11 @@ export class BrowserTestingDriver {
             throw new Error('Browser is not running. Call launch action first.');
         }
 
+        // Logs of the page that is being left must not be reported as logs of the next one
+        const samePage = (a: string, b: string) => a.split('#')[0] === b.split('#')[0];
+        if (!this.activeUrl || !samePage(this.activeUrl, url)) {
+            this.logs = [];
+        }
         this.activeUrl = url;
         await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
 
@@ -245,12 +253,24 @@ export class BrowserTestingDriver {
             throw new Error('Browser is not running. Call launch action first.');
         }
 
-        const result = await this.page.evaluate((userCode: string) => {
+        const result = await this.page.evaluate(async (userCode: string) => {
             try {
-                // Execute code in browser window context
-                const evalFn = new Function('cc', 'window', 'document', `return (${userCode});`);
-                const val = evalFn((window as any).cc, window, document);
-                return { success: true, value: val };
+                // An expression is returned as is; anything else runs as an async function body (use "return")
+                let evalFn: Function;
+                try {
+                    evalFn = new Function('cc', 'window', 'document', `return (${userCode});`);
+                } catch {
+                    const AsyncFunction = Object.getPrototypeOf(async function () { /* constructor lookup */ }).constructor;
+                    evalFn = new AsyncFunction('cc', 'window', 'document', userCode);
+                }
+                // Awaited here: a Promise cannot cross from the page to the tool
+                const val = await evalFn((window as any).cc, window, document);
+                if (val === undefined) return { success: true, value: null };
+                try {
+                    return { success: true, value: JSON.parse(JSON.stringify(val)) };
+                } catch {
+                    return { success: true, value: String(val), note: 'The value is not JSON-serializable; its string form is returned' };
+                }
             } catch (err: any) {
                 return { success: false, error: err.message || String(err) };
             }

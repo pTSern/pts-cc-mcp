@@ -1,8 +1,48 @@
 import { ToolDefinition, ToolResponse, ToolExecutor } from '../types';
 
+declare const Editor: any;
+
+interface BroadcastLogEntry { message: string; data: any; timestamp: number }
+interface BroadcastState {
+    listeners: Map<string, (...args: any[]) => void>;
+    log: BroadcastLogEntry[];
+}
+
+/**
+ * Listeners and the captured log live on globalThis, not on the tool instance: tool modules are re-created
+ * on every hot reload, and listeners registered by an old instance must not pile up or lose the log.
+ */
+function getBroadcastState(): BroadcastState {
+    const g = globalThis as any;
+    if (!g.__ptsCcMcpBroadcastState) {
+        g.__ptsCcMcpBroadcastState = { listeners: new Map(), log: [] };
+    }
+    return g.__ptsCcMcpBroadcastState as BroadcastState;
+}
+
+/** Keep one log entry small: broadcasts such as asset-db:asset-change carry whole asset infos. */
+function summarizePayload(args: any[]): any {
+    const compact = (value: any): any => {
+        if (value === null || value === undefined || typeof value !== 'object') return value;
+        try {
+            const text = JSON.stringify(value);
+            return text.length <= 400 ? value : `${text.slice(0, 400)}… (${text.length} chars)`;
+        } catch {
+            return '[unserializable]';
+        }
+    };
+    if (args.length === 0) return null;
+    return args.length === 1 ? compact(args[0]) : args.map(compact);
+}
+
 export class BroadcastTools implements ToolExecutor {
-    private listeners: Map<string, Function[]> = new Map();
-    private messageLog: Array<{ message: string; data: any; timestamp: number }> = [];
+    private get listeners(): Map<string, (...args: any[]) => void> {
+        return getBroadcastState().listeners;
+    }
+
+    private get messageLog(): BroadcastLogEntry[] {
+        return getBroadcastState().log;
+    }
 
     constructor() {
         this.setupBroadcastListeners();
@@ -95,40 +135,50 @@ export class BroadcastTools implements ToolExecutor {
         });
     }
 
-    private addBroadcastListener(messageType: string): void {
-        const listener = (data: any) => {
-            this.messageLog.push({
-                message: messageType,
-                data: data,
-                timestamp: Date.now()
-            });
-
-            // Keep log size within reasonable bounds
-            if (this.messageLog.length > 1000) {
-                this.messageLog = this.messageLog.slice(-500);
-            }
-
-            console.log(`[Broadcast] ${messageType}:`, data);
-        };
-
-        if (!this.listeners.has(messageType)) {
-            this.listeners.set(messageType, []);
+    private recordBroadcast(messageType: string, args: any[]): void {
+        const log = this.messageLog;
+        log.push({ message: messageType, data: summarizePayload(args), timestamp: Date.now() });
+        // Keep log size within reasonable bounds
+        if (log.length > 1000) {
+            log.splice(0, log.length - 500);
         }
-        this.listeners.get(messageType)!.push(listener);
+    }
 
-        // Register Editor message listener - commented out temporarily, Editor.Message API may not support
-        // Editor.Message.on(messageType, listener);
-        console.log(`[BroadcastTools] Added listener for ${messageType} (simulated)`);
+    /** @returns false when the editor API is not available (nothing was registered) */
+    private addBroadcastListener(messageType: string): boolean {
+        if (this.listeners.has(messageType)) return true;
+        if (typeof Editor === 'undefined' || typeof Editor?.Message?.addBroadcastListener !== 'function') return false;
+
+        const listener = (...args: any[]) => this.recordBroadcast(messageType, args);
+        Editor.Message.addBroadcastListener(messageType, listener);
+        this.listeners.set(messageType, listener);
+        return true;
     }
 
     private removeBroadcastListener(messageType: string): void {
-        const listeners = this.listeners.get(messageType);
-        if (listeners) {
-            listeners.forEach(listener => {
-                // Editor.Message.off(messageType, listener);
-                console.log(`[BroadcastTools] Removed listener for ${messageType} (simulated)`);
-            });
-            this.listeners.delete(messageType);
+        const listener = this.listeners.get(messageType);
+        if (!listener) return;
+        try {
+            Editor.Message.removeBroadcastListener(messageType, listener);
+        } catch {}
+        this.listeners.delete(messageType);
+    }
+
+    /** Send a broadcast to every editor process. */
+    public async emitBroadcast(messageType: string, data?: any): Promise<ToolResponse> {
+        if (!messageType || typeof messageType !== 'string' || !messageType.trim()) {
+            return { success: false, error: 'emit requires "channel" (the broadcast message name, e.g. "my-extension:refresh")' };
+        }
+        if (typeof Editor === 'undefined' || typeof Editor?.Message?.broadcast !== 'function') {
+            return { success: false, error: 'Editor broadcast API is not available' };
+        }
+        const channel = messageType.trim();
+        try {
+            if (data === undefined) Editor.Message.broadcast(channel);
+            else Editor.Message.broadcast(channel, data);
+            return { success: true, message: `Broadcast "${channel}" emitted`, data: { channel, listening: this.listeners.has(channel) } };
+        } catch (error: any) {
+            return { success: false, error: `Failed to emit broadcast "${channel}": ${error?.message || error}` };
         }
     }
 
@@ -157,8 +207,14 @@ export class BroadcastTools implements ToolExecutor {
     }
 
     private async listenBroadcast(messageType: string): Promise<ToolResponse> {
+        if (!messageType || typeof messageType !== 'string' || !messageType.trim()) {
+            return { success: false, error: 'subscribe requires "channel" (the broadcast message name, e.g. "scene:ready")' };
+        }
+        messageType = messageType.trim();
         if (!this.listeners.has(messageType)) {
-            this.addBroadcastListener(messageType);
+            if (!this.addBroadcastListener(messageType)) {
+                return { success: false, error: 'Editor broadcast listener API is not available' };
+            }
             return {
                 success: true,
                 data: {
@@ -200,7 +256,7 @@ export class BroadcastTools implements ToolExecutor {
 
     private async clearBroadcastLog(): Promise<ToolResponse> {
         const previousCount = this.messageLog.length;
-        this.messageLog = [];
+        this.messageLog.length = 0;
         return {
             success: true,
             data: {
@@ -213,7 +269,7 @@ export class BroadcastTools implements ToolExecutor {
     private async getActiveListeners(): Promise<ToolResponse> {
         const activeListeners = Array.from(this.listeners.keys()).map(messageType => ({
             messageType: messageType,
-            listenerCount: this.listeners.get(messageType)?.length || 0
+            listenerCount: 1
         }));
 
         return {

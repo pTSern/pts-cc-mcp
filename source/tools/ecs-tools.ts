@@ -217,17 +217,27 @@ export class EcsTools implements ToolExecutor {
         if (schema.settings) existing.settings = schema.settings;
         fs.writeFileSync(profilePath, JSON.stringify(existing, null, 2), 'utf8');
 
-        const secretDir = path.join(root, 'extensions', 'pts-ecs', 'assets', '_$secret');
-        const scriptsDir = path.join(root, 'extensions', 'pts-ecs', 'assets', 'scripts');
-        fs.mkdirSync(secretDir, { recursive: true });
-        fs.mkdirSync(scriptsDir, { recursive: true });
-        fs.writeFileSync(path.join(secretDir, 'ecs.components.js'), codegenMod.generateComponentsJs(schema.components), 'utf8');
-        fs.writeFileSync(path.join(secretDir, 'ecs.components.d.ts'), codegenMod.generateComponentsDts(schema.components), 'utf8');
-        fs.writeFileSync(path.join(secretDir, 'ecs.worlds.js'), codegenMod.generateWorldsJs(schema.worlds), 'utf8');
-        fs.writeFileSync(path.join(secretDir, 'ecs.worlds.d.ts'), codegenMod.generateWorldsDts(schema.worlds), 'utf8');
-        if (typeof codegenMod.generateDtoTs === 'function') {
-            fs.writeFileSync(path.join(scriptsDir, 'ecs.dto.ts'), codegenMod.generateDtoTs(schema.components, schema.settings), 'utf8');
-            fs.writeFileSync(path.join(secretDir, 'ecs.dto.d.ts'), codegenMod.generateDtoDts(schema.components, schema.settings), 'utf8');
+        // pts-ecs owns the list of generated files (dist/generator.js) and rewrites only the ones whose
+        // content changed. An older pts-ecs without that module still gets each file written here.
+        let generatorMod: any = null;
+        try {
+            generatorMod = require(path.join(extDist, 'generator.js'));
+        } catch {}
+        if (generatorMod && typeof generatorMod.writeGeneratedFiles === 'function') {
+            generatorMod.writeGeneratedFiles(path.join(root, 'extensions', 'pts-ecs'), schema);
+        } else {
+            const secretDir = path.join(root, 'extensions', 'pts-ecs', 'assets', '_$secret');
+            const scriptsDir = path.join(root, 'extensions', 'pts-ecs', 'assets', 'scripts');
+            fs.mkdirSync(secretDir, { recursive: true });
+            fs.mkdirSync(scriptsDir, { recursive: true });
+            fs.writeFileSync(path.join(secretDir, 'ecs.components.js'), codegenMod.generateComponentsJs(schema.components), 'utf8');
+            fs.writeFileSync(path.join(secretDir, 'ecs.components.d.ts'), codegenMod.generateComponentsDts(schema.components), 'utf8');
+            fs.writeFileSync(path.join(secretDir, 'ecs.worlds.js'), codegenMod.generateWorldsJs(schema.worlds), 'utf8');
+            fs.writeFileSync(path.join(secretDir, 'ecs.worlds.d.ts'), codegenMod.generateWorldsDts(schema.worlds), 'utf8');
+            if (typeof codegenMod.generateDtoTs === 'function') {
+                fs.writeFileSync(path.join(scriptsDir, 'ecs.dto.ts'), codegenMod.generateDtoTs(schema.components, schema.settings), 'utf8');
+                fs.writeFileSync(path.join(secretDir, 'ecs.dto.d.ts'), codegenMod.generateDtoDts(schema.components, schema.settings), 'utf8');
+            }
         }
 
         if (typeof Editor !== 'undefined' && Editor?.Message?.request) {

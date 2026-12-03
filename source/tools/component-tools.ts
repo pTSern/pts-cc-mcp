@@ -1,4 +1,6 @@
 import { ToolDefinition, ToolResponse, ToolExecutor, ComponentInfo } from '../types';
+import { compCidOf, compEnabledOf, compMatches, compTypeOf, compUuidOf } from '../utils/dump-utils';
+import { callSceneOp } from '../utils/scene-bridge';
 import { EXTENSION_NAME, SCENE_SCRIPT_TARGET } from '../constants';
 import { AssetResolver } from '../utils/asset-resolver';
 import { HeadlessEditTools } from './headless-edit-tools';
@@ -318,9 +320,9 @@ export class ComponentTools implements ToolExecutor {
             case 'remove_component':
                 return await this.removeComponent(args.nodeUuid, args.componentType);
             case 'get_components':
-                return await this.getComponents(args.nodeUuid);
+                return await this.listComponents(args.nodeUuid, { includeProperties: args.includeProperties });
             case 'get_component_info':
-                return await this.getComponentInfo(args.nodeUuid, args.componentType);
+                return await this.listComponents(args.nodeUuid, { componentType: args.componentType, includeProperties: true });
             case 'get_available_components':
                 return await this.getAvailableComponents(args.category);
             default:
@@ -374,6 +376,7 @@ export class ComponentTools implements ToolExecutor {
                     action: 'update_component',
                     nodePath: args?.nodeUuid || args?.uuid || args?.nodePath,
                     componentType: args?.componentType,
+                    componentIndex: args?.componentIndex,
                     property: args?.property,
                     properties: args?.properties,
                     value: args?.value,
@@ -383,7 +386,15 @@ export class ComponentTools implements ToolExecutor {
             });
         }
 
-        // Default: get / inspect
+        const readActions = ['get', 'get_headless', 'query', 'query_headless', 'inspect', 'inspect_headless', 'list', 'info'];
+        if (!readActions.includes(action)) {
+            return {
+                success: false,
+                error: `"${action}" is not available for file (headless) editing. Headless component actions: add, remove, update, set_property, get, edit_headless`
+            };
+        }
+
+        // get / inspect
         return await headless.inspectHeadless({
             targetFile,
             targetNode: args?.nodeUuid || args?.uuid || args?.nodePath,
@@ -399,7 +410,7 @@ export class ComponentTools implements ToolExecutor {
             case 'add':
                 return await this.addComponents(nodeUuid, componentType);
             case 'remove':
-                return await this.removeComponent(nodeUuid, componentType);
+                return await this.removeComponent(nodeUuid, componentType, args.componentIndex);
             case 'spine_setup':
                 return await this.handleSpineSetup(args);
             case 'invoke_method':
@@ -443,9 +454,14 @@ export class ComponentTools implements ToolExecutor {
         
         switch (action) {
             case 'list':
-                return await this.getComponents(nodeUuid);
+                return await this.listComponents(nodeUuid, {
+                    componentType,
+                    properties: args.properties,
+                    includeProperties: args.includeProperties
+                });
             case 'info':
-                return await this.getComponentInfo(nodeUuid, componentType);
+                if (!componentType) return { success: false, error: 'componentType is required for info' };
+                return await this.listComponents(nodeUuid, { componentType, properties: args.properties, includeProperties: true });
             case 'available_types':
                 return await this.getAvailableComponents(category || 'all');
             default:
@@ -524,14 +540,16 @@ export class ComponentTools implements ToolExecutor {
     public async handleParticleControl(args: any): Promise<ToolResponse> {
         try {
             const options = args?.options || args || {};
-            const command = options.command || options.action || 'query';
+            // "action" is the tool's action name here ("particle_control"); it is a command only for the legacy names
+            const commands = ['play', 'pause', 'stop', 'restart', 'query', 'set_speed'];
+            const command = options.command || (commands.includes(options.action) ? options.action : 'query');
             const nodeRef = options.nodePath || options.nodeUuid || options.path;
             const compUuid = options.uuid || options.compUuid;
 
             if (command === 'query') {
                 const targetComp = compUuid || (nodeRef ? await this.findParticleComponentUuid(nodeRef) : null);
                 if (!targetComp) {
-                    return { success: false, error: 'Particle component UUID or node reference required' };
+                    return { success: false, error: nodeRef ? `Node ${nodeRef} was not found or has no ParticleSystem component` : 'nodeUuid (or the particle component uuid) is required' };
                 }
                 const result: any = await Editor.Message.request('scene', 'execute-scene-script', {
                     name: SCENE_SCRIPT_TARGET,
@@ -544,7 +562,7 @@ export class ComponentTools implements ToolExecutor {
             if (command === 'set_speed') {
                 const targetComp = compUuid || (nodeRef ? await this.findParticleComponentUuid(nodeRef) : null);
                 if (!targetComp) {
-                    return { success: false, error: 'Particle component UUID or node reference required' };
+                    return { success: false, error: nodeRef ? `Node ${nodeRef} was not found or has no ParticleSystem component` : 'nodeUuid (or the particle component uuid) is required' };
                 }
                 const speed = typeof options.speed === 'number' ? options.speed : 1;
                 const result: any = await Editor.Message.request('scene', 'execute-scene-script', {
@@ -556,6 +574,21 @@ export class ComponentTools implements ToolExecutor {
             }
 
             // play / pause / stop / restart
+            if (!['play', 'pause', 'stop', 'restart'].includes(command)) {
+                return { success: false, error: `Unknown particle command "${command}". Valid: play, pause, stop, restart, query, set_speed` };
+            }
+            if (!nodeRef) {
+                return { success: false, error: 'nodeUuid is required' };
+            }
+            if (!(await this.findParticleComponentUuid(nodeRef))) {
+                return { success: false, error: `Node ${nodeRef} was not found or has no ParticleSystem component` };
+            }
+            // The editor's particle controls act on the selected node, so the node is selected first
+            if (Editor.Selection) {
+                Editor.Selection.clear('node');
+                Editor.Selection.select('node', [nodeRef]);
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
             const result: any = await Editor.Message.request('scene', 'execute-scene-script', {
                 name: SCENE_SCRIPT_TARGET,
                 method: 'particleAction',
@@ -571,8 +604,8 @@ export class ComponentTools implements ToolExecutor {
         try {
             const nodeInfo: any = await Editor.Message.request('scene', 'query-node', nodeRef);
             if (nodeInfo && Array.isArray(nodeInfo.__comps__)) {
-                const comp = nodeInfo.__comps__.find((c: any) => c.type && c.type.includes('ParticleSystem'));
-                return comp ? comp.value : null;
+                const comp = nodeInfo.__comps__.find((c: any) => compTypeOf(c).includes('ParticleSystem'));
+                return comp ? compUuidOf(comp) : null;
             }
         } catch (e) {}
         return null;
@@ -664,356 +697,285 @@ export class ComponentTools implements ToolExecutor {
         };
     }
 
-    private async addComponent(nodeUuid: string, componentType: string): Promise<ToolResponse> {
-        // First check if the component already exists on the node
-        const allComponentsInfo = await this.getComponents(nodeUuid);
-        if (allComponentsInfo.success && allComponentsInfo.data?.components) {
-            const existingComponent = allComponentsInfo.data.components.find((comp: any) => comp.type === componentType);
-            if (existingComponent) {
-                const reminder = this.getComponentReminder(componentType);
-                const message = reminder
-                    ? `Component '${componentType}' already exists on node. ${reminder}`
-                    : `Component '${componentType}' already exists on node`;
+    /** `set-property` answers false when the node does not exist; treat that as the failure it is. */
+    private async requestSetProperty(options: { uuid: string; path: string; dump: any }): Promise<void> {
+        const ok = await Editor.Message.request('scene', 'set-property', options);
+        if (ok === false) {
+            throw new Error(`The editor could not set "${options.path}": node ${options.uuid} does not exist`);
+        }
+    }
 
+    /** Raw component dumps of a node, or an error when the node does not exist. */
+    private async queryRawComponents(nodeUuid: string): Promise<{ comps: any[]; nodeName: string } | { error: string }> {
+        if (typeof nodeUuid !== 'string' || !nodeUuid) return { error: 'nodeUuid is required' };
+        const nodeData: any = await Editor.Message.request('scene', 'query-node', nodeUuid);
+        if (!nodeData) return { error: `Node not found: ${nodeUuid}` };
+        return {
+            comps: Array.isArray(nodeData.__comps__) ? nodeData.__comps__ : [],
+            nodeName: nodeData.name?.value ?? nodeUuid
+        };
+    }
+
+    private async addComponent(nodeUuid: string, componentType: string): Promise<ToolResponse> {
+        try {
+            if (typeof componentType !== 'string' || !componentType.trim()) {
+                return { success: false, error: 'componentType is required (e.g. "cc.Sprite" or a script class name)' };
+            }
+            componentType = componentType.trim();
+
+            const before = await this.queryRawComponents(nodeUuid);
+            if ('error' in before) return { success: false, error: before.error };
+
+            const existing = before.comps.find((comp: any) => compMatches(comp, componentType));
+            if (existing) {
+                const reminder = this.getComponentReminder(compTypeOf(existing));
                 return {
                     success: true,
-                    message: message,
+                    message: `Component '${compTypeOf(existing)}' already exists on node${reminder ? `. ${reminder}` : ''}`,
                     data: {
-                        nodeUuid: nodeUuid,
-                        componentType: componentType,
+                        nodeUuid,
+                        componentType: compTypeOf(existing),
+                        componentUuid: compUuidOf(existing),
                         componentVerified: true,
                         existing: true
                     }
                 };
             }
-        }
-        // Attempt to add component directly using Editor API
-        try {
+
             await Editor.Message.request('scene', 'create-component', {
                 uuid: nodeUuid,
                 component: componentType
             });
-            // Wait a short time for Editor to complete adding the component
-            await new Promise(resolve => setTimeout(resolve, 100));
-            // Re-query node info to verify if the component was successfully added
-            try {
-                const allComponentsInfo2 = await this.getComponents(nodeUuid);
-                if (allComponentsInfo2.success && allComponentsInfo2.data?.components) {
-                    const addedComponent = allComponentsInfo2.data.components.find((comp: any) => comp.type === componentType);
-                    if (addedComponent) {
-                        const reminder = this.getComponentReminder(componentType);
-                        const message = reminder
-                            ? `Component '${componentType}' added successfully. ${reminder}`
-                            : `Component '${componentType}' added successfully`;
 
-                        return {
-                            success: true,
-                            message: message,
-                            data: {
-                                nodeUuid: nodeUuid,
-                                componentType: componentType,
-                                componentVerified: true,
-                                existing: false
-                            }
-                        };
-                    } else {
-                        return {
-                            success: false,
-                            error: `Component '${componentType}' was not found on node after addition. Available components: ${allComponentsInfo2.data.components.map((c: any) => c.type).join(', ')}`
-                        };
-                    }
-                } else {
-                    return {
-                        success: false,
-                        error: `Failed to verify component addition: ${allComponentsInfo2.error || 'Unable to get node components'}`
-                    };
-                }
-            } catch (verifyError: any) {
+            // The editor only logs a warning when it cannot add the component, so the node is read back
+            const knownUuids = new Set(before.comps.map((comp: any) => compUuidOf(comp)));
+            let added: any = null;
+            for (let attempt = 0; attempt < 3 && !added; attempt++) {
+                if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 100));
+                const after = await this.queryRawComponents(nodeUuid);
+                if ('error' in after) return { success: false, error: after.error };
+                // Required components (e.g. cc.UITransform) may be added too: pick the one that was asked for
+                const fresh = after.comps.filter((comp: any) => !knownUuids.has(compUuidOf(comp)));
+                added = fresh.find((comp: any) => compMatches(comp, componentType)) || null;
+            }
+
+            if (!added) {
                 return {
                     success: false,
-                    error: `Failed to verify component addition: ${verifyError.message}`
+                    error: `Component '${componentType}' was not added. The class is not registered (wrong name, or the script failed to compile), or it conflicts with a component already on the node.`
                 };
             }
-        } catch (err: any) {
-            // Fallback: use scene script
-            const options = {
-                name: SCENE_SCRIPT_TARGET,
-                method: 'addComponentToNode',
-                args: [nodeUuid, componentType]
+
+            const addedType = compTypeOf(added);
+            const reminder = this.getComponentReminder(addedType);
+            return {
+                success: true,
+                message: `Component '${addedType}' added successfully${reminder ? `. ${reminder}` : ''}`,
+                data: {
+                    nodeUuid,
+                    componentType: addedType,
+                    componentUuid: compUuidOf(added),
+                    componentVerified: true,
+                    existing: false
+                }
             };
-            try {
-                const result = await Editor.Message.request('scene', 'execute-scene-script', options);
-                return result;
-            } catch (err2: any) {
-                return { success: false, error: `Direct API failed: ${err.message}, Scene script failed: ${err2.message}` };
-            }
+        } catch (err: any) {
+            return { success: false, error: `Failed to add component: ${err.message}` };
         }
     }
 
-    private async removeComponent(nodeUuid: string, componentType: string): Promise<ToolResponse> {
-        // 1. Find all components on the node
-        const allComponentsInfo = await this.getComponents(nodeUuid);
-        if (!allComponentsInfo.success || !allComponentsInfo.data?.components) {
-            return { success: false, error: `Failed to get components for node '${nodeUuid}': ${allComponentsInfo.error}` };
-        }
-
-        // 2. Find the component index where type field equals componentType
-        const componentIndex = allComponentsInfo.data.components.findIndex((comp: any) => comp.type === componentType);
-        if (componentIndex === -1) {
-            return { success: false, error: `Component cid '${componentType}' not found on node '${nodeUuid}'. Please use getComponents to get the type field (cid) as componentType.` };
-        }
-
-        // 3. Try multiple API methods to remove component
+    private async removeComponent(nodeUuid: string, componentType: string, componentIndex?: number): Promise<ToolResponse> {
         try {
-            console.log(`Attempting to remove component at index ${componentIndex} (type: ${componentType}) from node ${nodeUuid}`);
-
-            let removeSuccessful = false;
-
-            // Method 1: Use remove-array-element API (based on message logs)
-            try {
-                await Editor.Message.request('scene', 'remove-array-element', {
-                    uuid: nodeUuid,
-                    path: '__comps__',
-                    index: componentIndex
-                });
-                removeSuccessful = true;
-            } catch (removeError) {
-                console.log(`remove-array-element failed:`, removeError);
+            if (typeof componentType !== 'string' || !componentType.trim()) {
+                return { success: false, error: 'componentType is required' };
             }
+            const before = await this.queryRawComponents(nodeUuid);
+            if ('error' in before) return { success: false, error: before.error };
 
-            // Method 2: Try delete-component API
-            if (!removeSuccessful) {
-                try {
-                    await Editor.Message.request('scene', 'delete-component', {
-                        uuid: nodeUuid,
-                        component: componentType
-                    });
-                    removeSuccessful = true;
-                } catch (deleteError) {
-                    console.log(`delete-component failed:`, deleteError);
-                }
-            }
-
-            // Method 3: Fallback - use original remove-component API with index
-            if (!removeSuccessful) {
-                try {
-                    await Editor.Message.request('scene', 'remove-component', {
-                        uuid: nodeUuid,
-                        component: componentIndex
-                    });
-                    removeSuccessful = true;
-                } catch (removeError2) {
-                    console.log(`remove-component with index failed:`, removeError2);
-                }
-            }
-
-            // Method 4: Try remove-component API with type name (original code)
-            if (!removeSuccessful) {
-                try {
-                    await Editor.Message.request('scene', 'remove-component', {
-                        uuid: nodeUuid,
-                        component: componentType
-                    });
-                    removeSuccessful = true;
-                } catch (removeError3) {
-                    console.log(`remove-component with type failed:`, removeError3);
-                }
-            }
-
-            // 4. Query once more to confirm whether it was removed
-            const afterRemoveInfo = await this.getComponents(nodeUuid);
-            const stillExists = afterRemoveInfo.success && afterRemoveInfo.data?.components?.some((comp: any) => comp.type === componentType);
-            console.log(`After removal - components count: ${afterRemoveInfo.data?.components?.length}, still exists: ${stillExists}`);
-
-            if (stillExists) {
-                return { success: false, error: `Component cid '${componentType}' was not removed from node '${nodeUuid}'. Index used: ${componentIndex}` };
-            } else {
+            // componentType may be the class name, its compressed id, or the component UUID itself
+            const matches = before.comps.filter((comp: any) => compMatches(comp, componentType) || compUuidOf(comp) === componentType);
+            if (matches.length === 0) {
                 return {
-                    success: true,
-                    message: `✅ Component '${componentType}' removed`,
-                    data: { nodeUuid, componentType, removedIndex: componentIndex }
+                    success: false,
+                    error: `Component '${componentType}' not found on node '${before.nodeName}'. Components: ${before.comps.map((c: any) => compTypeOf(c)).join(', ') || '(none)'}`
                 };
             }
+            const index = Number.isInteger(componentIndex) ? (componentIndex as number) : 0;
+            const target = matches[index];
+            if (!target) {
+                return { success: false, error: `componentIndex ${index} is out of range: the node has ${matches.length} '${componentType}' component(s)` };
+            }
+            const targetUuid = compUuidOf(target);
+            if (!targetUuid) {
+                return { success: false, error: `Could not read the UUID of component '${compTypeOf(target)}'` };
+            }
+
+            await Editor.Message.request('scene', 'remove-component', { uuid: targetUuid });
+
+            const after = await this.queryRawComponents(nodeUuid);
+            if ('error' in after) return { success: false, error: after.error };
+            if (after.comps.some((comp: any) => compUuidOf(comp) === targetUuid)) {
+                return {
+                    success: false,
+                    error: `Component '${compTypeOf(target)}' was not removed: another component on the node requires it (remove that one first).`
+                };
+            }
+            return {
+                success: true,
+                message: `✅ Component '${compTypeOf(target)}' removed`,
+                data: { nodeUuid, componentType: compTypeOf(target), componentUuid: targetUuid }
+            };
         } catch (err: any) {
-            console.log(`Remove component error:`, err);
             return { success: false, error: `Failed to remove component: ${err.message}` };
         }
     }
 
+    /**
+     * Components of a node with their full property dumps. Internal use: the dumps are large,
+     * callers that answer a client use listComponents / getComponentInfo instead.
+     */
     private async getComponents(nodeUuid: string): Promise<ToolResponse> {
-        // Prefer querying node info directly using Editor API
         try {
-            const nodeData = await Editor.Message.request('scene', 'query-node', nodeUuid);
-            if (nodeData && nodeData.__comps__) {
-                const components = nodeData.__comps__.map((comp: any) => ({
-                    type: comp.__type__ || comp.cid || comp.type || 'Unknown',
-                    uuid: comp.uuid?.value || comp.uuid || null,
-                    enabled: comp.enabled !== undefined ? comp.enabled : true,
-                    properties: this.extractComponentProperties(comp)
-                }));
-
-                return {
-                    success: true,
-                    data: {
-                        nodeUuid: nodeUuid,
-                        components: components
-                    }
-                };
-            } else {
-                return { success: false, error: 'Node not found or no components data' };
-            }
+            const raw = await this.queryRawComponents(nodeUuid);
+            if ('error' in raw) return { success: false, error: raw.error };
+            const components = raw.comps.map((comp: any) => ({
+                type: compTypeOf(comp),
+                cid: compCidOf(comp),
+                uuid: compUuidOf(comp),
+                enabled: compEnabledOf(comp),
+                properties: this.extractComponentProperties(comp)
+            }));
+            return { success: true, data: { nodeUuid, components } };
         } catch (err: any) {
-            // Fallback: use scene script
-            const options = {
-                name: SCENE_SCRIPT_TARGET,
-                method: 'getNodeInfo',
-                args: [nodeUuid]
-            };
-
-            try {
-                const result = await Editor.Message.request('scene', 'execute-scene-script', options);
-                if (result.success) {
-                    return {
-                        success: true,
-                        data: result.data.components
-                    };
-                } else {
-                    return result;
-                }
-            } catch (err2: any) {
-                return { success: false, error: `Direct API failed: ${err.message}, Scene script failed: ${err2.message}` };
-            }
+            return { success: false, error: err.message };
         }
     }
 
-    private async getComponentInfo(nodeUuid: string, componentType: string): Promise<ToolResponse> {
-        // Prefer querying node info directly using Editor API
+    private static readonly INTERNAL_PROPS = new Set(['uuid', 'name', 'enabled', 'node', '__scriptAsset', '_objFlags', '__prefab', '__editorExtras__', '_name', '_enabled']);
+
+    /** Plain value of one property dump: `{ value, type, ... }` wrappers are removed at every level. */
+    private simplifyDump(dump: any, depth: number = 0): any {
+        if (dump === null || dump === undefined || typeof dump !== 'object') return dump;
+        if (!('value' in dump)) return dump;
+        const value = dump.value;
+        if (value === null || value === undefined || typeof value !== 'object') return value;
+        if (depth > 6) return '[...]';
+        if (Array.isArray(value)) return value.map((item: any) => this.simplifyDump(item, depth + 1));
+        // A nested object is a map of dumps; a value type (Vec3, Color, Size, asset / node reference) is plain data
+        const entries = Object.entries(value);
+        const isDumpMap = entries.length > 0 && entries.every(([, v]) => v && typeof v === 'object' && 'value' in (v as any) && 'type' in (v as any));
+        if (!isDumpMap) return value;
+        const out: Record<string, any> = {};
+        for (const [key, sub] of entries) {
+            if ((sub as any).visible === false) continue;
+            out[key] = this.simplifyDump(sub, depth + 1);
+        }
+        return out;
+    }
+
+    private summarizeComponent(comp: any, index: number, withValues: boolean, only?: string[]): Record<string, any> {
+        const props = comp?.value && typeof comp.value === 'object' ? comp.value : {};
+        const names = Object.keys(props).filter(key => !ComponentTools.INTERNAL_PROPS.has(key) && props[key]?.visible !== false);
+        const summary: Record<string, any> = {
+            index,
+            type: compTypeOf(comp),
+            uuid: compUuidOf(comp),
+            enabled: compEnabledOf(comp)
+        };
+        if (compCidOf(comp) && compCidOf(comp) !== compTypeOf(comp)) summary.cid = compCidOf(comp);
+        if (withValues) {
+            const values: Record<string, any> = {};
+            for (const key of only && only.length > 0 ? only : names) {
+                if (key in props) values[key] = this.simplifyDump(props[key]);
+            }
+            summary.properties = values;
+        } else {
+            summary.propertyNames = names;
+        }
+        return summary;
+    }
+
+    /**
+     * Components of a node, for a client. Property values are returned only when asked for
+     * (a componentType, a property list, or includeProperties), so the default answer stays small.
+     */
+    private async listComponents(nodeUuid: string, options: { componentType?: string; properties?: string[]; includeProperties?: boolean } = {}): Promise<ToolResponse> {
         try {
-            const nodeData = await Editor.Message.request('scene', 'query-node', nodeUuid);
-            if (nodeData && nodeData.__comps__) {
-                const component = nodeData.__comps__.find((comp: any) => {
-                    const compType = comp.__type__ || comp.cid || comp.type;
-                    return compType === componentType;
-                });
+            const raw = await this.queryRawComponents(nodeUuid);
+            if ('error' in raw) return { success: false, error: raw.error };
 
-                if (component) {
-                    return {
-                        success: true,
-                        data: {
-                            nodeUuid: nodeUuid,
-                            componentType: componentType,
-                            enabled: (component as any).enabled !== undefined ? (component as any).enabled : true,
-                            properties: this.extractComponentProperties(component)
-                        }
-                    };
-                } else {
-                    return { success: false, error: `Component '${componentType}' not found on node` };
-                }
-            } else {
-                return { success: false, error: 'Node not found or no components data' };
+            const wanted = typeof options.componentType === 'string' && options.componentType.trim() ? options.componentType.trim() : '';
+            const only = Array.isArray(options.properties) ? options.properties.filter(p => typeof p === 'string') : undefined;
+            const withValues = options.includeProperties === true || Boolean(wanted) || Boolean(only && only.length > 0);
+
+            const components: any[] = [];
+            raw.comps.forEach((comp: any, index: number) => {
+                if (wanted && !compMatches(comp, wanted) && compUuidOf(comp) !== wanted) return;
+                components.push(this.summarizeComponent(comp, index, withValues, only));
+            });
+
+            if (wanted && components.length === 0) {
+                return {
+                    success: false,
+                    error: `Component '${wanted}' not found on node '${raw.nodeName}'. Components: ${raw.comps.map((c: any) => compTypeOf(c)).join(', ') || '(none)'}`
+                };
             }
-        } catch (err: any) {
-            // Fallback: use scene script
-            const options = {
-                name: SCENE_SCRIPT_TARGET,
-                method: 'getNodeInfo',
-                args: [nodeUuid]
+            return {
+                success: true,
+                data: { nodeUuid, nodeName: raw.nodeName, count: components.length, components }
             };
+        } catch (err: any) {
+            return { success: false, error: err.message };
+        }
+    }
 
-            try {
-                const result = await Editor.Message.request('scene', 'execute-scene-script', options);
-                if (result.success && result.data.components) {
-                    const component = result.data.components.find((comp: any) => comp.type === componentType);
-                    if (component) {
-                        return {
-                            success: true,
-                            data: {
-                                nodeUuid: nodeUuid,
-                                componentType: componentType,
-                                ...component
-                            }
-                        };
-                    } else {
-                        return { success: false, error: `Component '${componentType}' not found on node` };
-                    }
-                } else {
-                    return { success: false, error: result.error || 'Failed to get component info' };
-                }
-            } catch (err2: any) {
-                return { success: false, error: `Direct API failed: ${err.message}, Scene script failed: ${err2.message}` };
+    /** One component with its raw property dumps (used internally for verification). */
+    private async getComponentInfo(nodeUuid: string, componentType: string): Promise<ToolResponse> {
+        try {
+            const raw = await this.queryRawComponents(nodeUuid);
+            if ('error' in raw) return { success: false, error: raw.error };
+            const component = raw.comps.find((comp: any) => compMatches(comp, componentType));
+            if (!component) {
+                return { success: false, error: `Component '${componentType}' not found on node` };
             }
+            return {
+                success: true,
+                data: {
+                    nodeUuid,
+                    componentType: compTypeOf(component),
+                    componentUuid: compUuidOf(component),
+                    enabled: compEnabledOf(component),
+                    properties: this.extractComponentProperties(component)
+                }
+            };
+        } catch (err: any) {
+            return { success: false, error: err.message };
         }
     }
 
     private extractComponentProperties(component: any): Record<string, any> {
-        console.log(`[extractComponentProperties] Processing component:`, Object.keys(component));
-        
-        // Check if component has a value property, which usually contains actual component properties
-        if (component.value && typeof component.value === 'object') {
-            console.log(`[extractComponentProperties] Found component.value with properties:`, Object.keys(component.value));
-            return component.value; // Directly return value object, which contains all component properties
+        // The dump keeps the component's properties under "value"
+        if (component && component.value && typeof component.value === 'object') {
+            return component.value;
         }
-        
-        // Fallback: extract properties directly from component object
-        const properties: Record<string, any> = {};
-        const excludeKeys = ['__type__', 'enabled', 'node', '_id', '__scriptAsset', 'uuid', 'name', '_name', '_objFlags', '_enabled', 'type', 'readonly', 'visible', 'cid', 'editor', 'extends'];
-        
-        for (const key in component) {
-            if (!excludeKeys.includes(key) && !key.startsWith('_')) {
-                console.log(`[extractComponentProperties] Found direct property '${key}':`, typeof component[key]);
-                properties[key] = component[key];
-            }
-        }
-        
-        console.log(`[extractComponentProperties] Final extracted properties:`, Object.keys(properties));
-        return properties;
+        return {};
     }
 
     private async findComponentTypeByUuid(componentUuid: string): Promise<string | null> {
-        console.log(`[findComponentTypeByUuid] Searching for component type with UUID: ${componentUuid}`);
         if (!componentUuid) {
             return null;
         }
         try {
-            const nodeTree = await Editor.Message.request('scene', 'query-node-tree');
-            if (!nodeTree) {
-                console.warn('[findComponentTypeByUuid] Failed to query node tree.');
-                return null;
-            }
-
-            const queue: any[] = [nodeTree];
-            
+            // Every node of the tree lists its components as { type, value: componentUuid }
+            const nodeTree: any = await Editor.Message.request('scene', 'query-node-tree');
+            const queue: any[] = nodeTree ? [nodeTree] : [];
             while (queue.length > 0) {
-                const currentNodeInfo = queue.shift();
-                if (!currentNodeInfo || !currentNodeInfo.uuid) {
-                    continue;
+                const current = queue.shift();
+                for (const comp of current?.components || []) {
+                    if (comp && comp.value === componentUuid) return comp.type || null;
                 }
-
-                try {
-                    const fullNodeData = await Editor.Message.request('scene', 'query-node', currentNodeInfo.uuid);
-                    if (fullNodeData && fullNodeData.__comps__) {
-                        for (const comp of fullNodeData.__comps__) {
-                            const compAny = comp as any; // Cast to any to access dynamic properties
-                            // The component UUID is nested in the 'value' property
-                            if (compAny.uuid && compAny.uuid.value === componentUuid) {
-                                const componentType = compAny.__type__;
-                                console.log(`[findComponentTypeByUuid] Found component type '${componentType}' for UUID ${componentUuid} on node ${fullNodeData.name?.value}`);
-                                return componentType;
-                            }
-                        }
-                    }
-                } catch (e) {
-                    console.warn(`[findComponentTypeByUuid] Could not query node ${currentNodeInfo.uuid}:`, e);
-                }
-
-                if (currentNodeInfo.children) {
-                    for (const child of currentNodeInfo.children) {
-                        queue.push(child);
-                    }
-                }
+                for (const child of current?.children || []) queue.push(child);
             }
-
-            console.warn(`[findComponentTypeByUuid] Component with UUID ${componentUuid} not found in scene tree.`);
             return null;
         } catch (error) {
             console.error(`[findComponentTypeByUuid] Error while searching for component type:`, error);
@@ -1149,7 +1111,7 @@ export class ComponentTools implements ToolExecutor {
                 const comp = allComponents[i];
                 availableTypes.push(comp.type);
 
-                if (comp.type === componentType) {
+                if (compMatches(comp, componentType)) {
                     targetComponent = comp;
                     break;
                 }
@@ -1211,7 +1173,16 @@ export class ComponentTools implements ToolExecutor {
                         processedValue = Number(value);
                         break;
                     case 'boolean':
-                        processedValue = Boolean(value);
+                        // Boolean("false") is true: text is read as text
+                        if (typeof value === 'string') {
+                            const text = value.trim().toLowerCase();
+                            if (text !== 'true' && text !== 'false') {
+                                throw new Error(`Boolean value must be true or false, got "${value}"`);
+                            }
+                            processedValue = text === 'true';
+                        } else {
+                            processedValue = Boolean(value);
+                        }
                         break;
                     case 'color':
                         if (typeof value === 'string') {
@@ -1266,6 +1237,11 @@ export class ComponentTools implements ToolExecutor {
                         break;
                     case 'node':
                         if (typeof value === 'string') {
+                            // An unknown UUID would make the editor clear the reference that is there now
+                            const referenced = await Editor.Message.request('scene', 'query-node', value).catch(() => null);
+                            if (!referenced) {
+                                throw new Error(`Node not found: ${value}. The existing reference was left as it is.`);
+                            }
                             processedValue = { uuid: value };
                         } else {
                             throw new Error('Node reference value must be a string UUID');
@@ -1300,6 +1276,11 @@ export class ComponentTools implements ToolExecutor {
                         break;
                     case 'nodeArray':
                         if (Array.isArray(value)) {
+                            for (const item of value) {
+                                if (typeof item !== 'string') throw new Error('NodeArray items must be string UUIDs');
+                                const referenced = await Editor.Message.request('scene', 'query-node', item).catch(() => null);
+                                if (!referenced) throw new Error(`Node not found: ${item}. Nothing was changed.`);
+                            }
                             processedValue = value.map((item: any) => {
                                 if (typeof item === 'string') {
                                     return { uuid: item };
@@ -1367,8 +1348,7 @@ export class ComponentTools implements ToolExecutor {
                 let rawComponentIndex = -1;
                 for (let i = 0; i < rawNodeData.__comps__.length; i++) {
                     const comp = rawNodeData.__comps__[i] as any;
-                    const compType = comp.__type__ || comp.cid || comp.type || 'Unknown';
-                    if (compType === componentType) {
+                    if (compMatches(comp, componentType)) {
                         rawComponentIndex = i;
                         break;
                     }
@@ -1409,7 +1389,7 @@ export class ComponentTools implements ToolExecutor {
                         assetType = 'cc.Prefab';
                     }
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1424,14 +1404,14 @@ export class ComponentTools implements ToolExecutor {
                     const height = value.height !== undefined ? Number(value.height) : 100;
                     
                     // Set width first
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: `__comps__.${rawComponentIndex}.width`,
                         dump: { value: width }
                     });
                     
                     // Then set height
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: `__comps__.${rawComponentIndex}.height`,
                         dump: { value: height }
@@ -1443,14 +1423,14 @@ export class ComponentTools implements ToolExecutor {
                     const anchorY = value.y !== undefined ? Number(value.y) : 0.5;
                     
                     // Set anchorX first
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: `__comps__.${rawComponentIndex}.anchorX`,
                         dump: { value: anchorX }
                     });
                     
                     // Then set anchorY  
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: `__comps__.${rawComponentIndex}.anchorY`,
                         dump: { value: anchorY }
@@ -1467,7 +1447,7 @@ export class ComponentTools implements ToolExecutor {
                     
                     console.log(`[ComponentTools] Setting color value:`, colorValue);
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1483,7 +1463,7 @@ export class ComponentTools implements ToolExecutor {
                         z: Number(processedValue.z) || 0
                     };
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1498,7 +1478,7 @@ export class ComponentTools implements ToolExecutor {
                         y: Number(processedValue.y) || 0
                     };
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1513,7 +1493,7 @@ export class ComponentTools implements ToolExecutor {
                         height: Number(processedValue.height) || 0
                     };
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1524,7 +1504,7 @@ export class ComponentTools implements ToolExecutor {
                 } else if (propertyType === 'node' && processedValue && typeof processedValue === 'object' && 'uuid' in processedValue) {
                     // Special handling for node references
                     console.log(`[ComponentTools] Setting node reference with UUID: ${processedValue.uuid}`);
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1597,7 +1577,7 @@ export class ComponentTools implements ToolExecutor {
                             const comp = targetNodeData.__comps__[i] as any;
                             console.log(`[ComponentTools] Checking component ${i}: type=${comp.type}, target=${expectedComponentType}`);
                             
-                            if (comp.type === expectedComponentType) {
+                            if (compMatches(comp, expectedComponentType)) {
                                 targetComponent = comp;
                                 console.log(`[ComponentTools] Found matching component at index ${i}: ${comp.type}`);
                                 
@@ -1641,7 +1621,7 @@ export class ComponentTools implements ToolExecutor {
                         
                         // Try using same format as node/asset references: {uuid: componentId}
                         // Test whether component reference can be set correctly
-                        await Editor.Message.request('scene', 'set-property', {
+                        await this.requestSetProperty({
                             uuid: nodeUuid,
                             path: propertyPath,
                             dump: { 
@@ -1658,7 +1638,7 @@ export class ComponentTools implements ToolExecutor {
                     // Special handling for node arrays - preserve preprocessed format
                     console.log(`[ComponentTools] Setting node array:`, processedValue);
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1680,7 +1660,7 @@ export class ComponentTools implements ToolExecutor {
                         }
                     });
                     
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { 
@@ -1690,7 +1670,7 @@ export class ComponentTools implements ToolExecutor {
                     });
                 } else {
                     // Normal property setting for non-asset properties
-                    await Editor.Message.request('scene', 'set-property', {
+                    await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
                         dump: { value: processedValue }
@@ -1704,14 +1684,17 @@ export class ComponentTools implements ToolExecutor {
 
                 return {
                     success: true,
-                    message: `Successfully set ${componentType}.${property}`,
+                    message: verification.verified
+                        ? `Successfully set ${componentType}.${property}`
+                        : `The editor accepted ${componentType}.${property}, but the value read back is different`,
                     data: {
                         nodeUuid,
                         componentType,
                         property,
                         actualValue: verification.actualValue,
                         changeVerified: verification.verified
-                    }
+                    },
+                    ...(verification.verified ? {} : { warning: `${componentType}.${property} did not read back as the requested value. Check propertyType and the value shape.` })
                 };
 
         } catch (error: any) {
@@ -2391,10 +2374,7 @@ export class ComponentTools implements ToolExecutor {
             }
             
             // Find component
-            const component = rawNodeData.__comps__.find((comp: any) => {
-                const compType = comp.__type__ || comp.cid || comp.type;
-                return compType === componentType;
-            });
+            const component = rawNodeData.__comps__.find((comp: any) => compMatches(comp, componentType));
             
             if (!component) {
                 return null;
@@ -2796,7 +2776,7 @@ export class ComponentTools implements ToolExecutor {
 
             // Use correct editor API format, based on engine source code analysis results
             try {
-                const result = await Editor.Message.request('scene', 'set-property', {
+                const result = await this.requestSetProperty({
                     uuid: nodeUuid,
                     path: `__comps__.${buttonIndex}.clickEvents`,
                     dump: {
@@ -2921,31 +2901,33 @@ export class ComponentTools implements ToolExecutor {
             const { nodeUuid, componentType, properties, autoSave } = args;
             if (!nodeUuid) return { success: false, error: 'nodeUuid is required' };
             if (!componentType) return { success: false, error: 'componentType is required' };
-            if (!properties || typeof properties !== 'object') {
+            if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
                 return { success: false, error: 'properties object is required' };
             }
 
+            // db:// URLs become UUIDs here; the scene process loads the assets and builds nested objects
             const resolvedProperties = await AssetResolver.resolvePropertiesDeep(properties);
-
-            const options = {
-                name: SCENE_SCRIPT_TARGET,
-                method: 'updateComponent',
-                args: [nodeUuid, componentType, resolvedProperties]
-            };
-
-            const result: any = await Editor.Message.request('scene', 'execute-scene-script', options);
-
-            if (result && result.success && autoSave) {
-                try {
-                    await Editor.Message.request('scene', 'save-scene');
-                } catch (saveErr: any) {
-                    console.warn('[ComponentTools] autoSave error:', saveErr);
-                }
+            const result: any = await callSceneOp('updateComponent', [
+                nodeUuid,
+                componentType,
+                resolvedProperties,
+                { componentIndex: args.componentIndex }
+            ]);
+            if (!result || result.success !== true) {
+                return result || { success: false, error: 'No response from the scene process' };
             }
 
-            return result || { success: false, error: 'No response from scene script' };
+            // Saving is opt-in: an update must not write unrelated unsaved work to disk behind the caller's back
+            if (autoSave === true) {
+                try {
+                    await Editor.Message.request('scene', 'save-scene');
+                    result.data = { ...(result.data || {}), saved: true };
+                } catch (saveErr: any) {
+                    result.warning = `Properties were updated, but saving failed: ${saveErr?.message || saveErr}`;
+                }
+            }
+            return result;
         } catch (err: any) {
-            console.error('[ComponentTools] updateComponent error:', err);
             return {
                 success: false,
                 error: `Failed to update component: ${err.message}`
@@ -2955,19 +2937,24 @@ export class ComponentTools implements ToolExecutor {
 
     private async queryClassInfo(args: any): Promise<ToolResponse> {
         try {
-            const { className } = args;
+            const className = args?.className || args?.componentType;
             if (!className) return { success: false, error: 'className is required' };
-
-            const options = {
-                name: SCENE_SCRIPT_TARGET,
-                method: 'getClassInfo',
-                args: [className]
-            };
-
-            const result: any = await Editor.Message.request('scene', 'execute-scene-script', options);
-            return result || { success: false, error: 'No response from scene script' };
+            const result: any = await callSceneOp('getClassInfo', [className, { includeHidden: args?.includeHidden === true }]);
+            return result || { success: false, error: 'No response from the scene process' };
         } catch (err: any) {
             return { success: false, error: `Failed to query class info: ${err.message}` };
+        }
+    }
+
+    /** Animations and skins of the Spine component on a node. */
+    public async handleSpineQuery(args: any): Promise<ToolResponse> {
+        try {
+            const nodeRef = args?.nodeUuid || args?.nodePath;
+            if (!nodeRef) return { success: false, error: 'nodeUuid (or nodePath) is required for query_animations' };
+            const result: any = await callSceneOp('spineInfo', [nodeRef]);
+            return result || { success: false, error: 'No response from the scene process' };
+        } catch (err: any) {
+            return { success: false, error: `Failed to query spine animations: ${err.message}` };
         }
     }
 
@@ -3006,7 +2993,7 @@ export class ComponentTools implements ToolExecutor {
                 : [];
 
             const targetType = componentType === 'sp.Skeleton' ? 'sp.Skeleton' : 'FastSpine';
-            const hasComp = existingComps.some((c: any) => c.type === targetType || c.type?.includes(targetType));
+            const hasComp = existingComps.some((c: any) => compMatches(c, targetType));
 
             // 3. Attach component if missing
             if (!hasComp) {

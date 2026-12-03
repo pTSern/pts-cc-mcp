@@ -76,6 +76,8 @@ export const methods: { [key: string]: (...any: any) => any } = {
         const settings = mcpServer ? mcpServer.getSettings() : readSettings();
         return {
             ...status,
+            // The panel (renderer) must send this as X-Hub-Token on its HTTP calls to the Hub
+            hubToken: mcpServer ? mcpServer.getHubControlToken() : '',
             settings: settings
         };
     },
@@ -273,6 +275,10 @@ async function checkAgentsDocBootstrap(): Promise<void> {
         const projectRoot = Editor.Project.path;
         const agentsFilePath = path.join(projectRoot, 'AGENTS.md');
         if (!fs.existsSync(agentsFilePath)) {
+            // Asked once per project: a "Cancel" is remembered in settings/mcp-server.json
+            if (readSettings().agentsDocPromptDismissed === true) {
+                return;
+            }
             console.log('[pTS MCP] No AGENTS.md detected in project root, prompting user...');
             if (Editor.Dialog && typeof Editor.Dialog.info === 'function') {
                 const res = await Editor.Dialog.info(
@@ -287,6 +293,12 @@ async function checkAgentsDocBootstrap(): Promise<void> {
                 if (res && res.response === 0) {
                     fs.writeFileSync(agentsFilePath, generateAgentsDocContent(), 'utf8');
                     console.log('[pTS MCP] ✅ Generated AGENTS.md at project root:', agentsFilePath);
+                } else {
+                    try {
+                        saveSettings({ ...readSettings(), agentsDocPromptDismissed: true });
+                    } catch (saveErr) {
+                        console.warn('[pTS MCP] Could not remember the AGENTS.md answer:', saveErr);
+                    }
                 }
             }
         }

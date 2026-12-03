@@ -8,7 +8,10 @@ const DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024; // 64 MB (supports large base64
  */
 export class NdjsonConnection<TIn = any, TOut = any> {
     private socket: net.Socket;
-    private buffer: string = '';
+    /** Pieces of the frame currently being received (joined once, when its newline arrives). */
+    private pendingParts: string[] = [];
+    /** UTF-8 size of `pendingParts`, maintained incrementally. */
+    private pendingBytes: number = 0;
     private closed: boolean = false;
     private closeNotified: boolean = false;
     private maxLineBytes: number;
@@ -44,39 +47,68 @@ export class NdjsonConnection<TIn = any, TOut = any> {
         if (this.closeNotified) return;
         this.closeNotified = true;
         this.closed = true;
-        this.buffer = '';
+        this.resetPending();
         for (const handler of this.closeHandlers) {
             try { handler(hadError); } catch {}
         }
     }
 
+    private resetPending(): void {
+        this.pendingParts = [];
+        this.pendingBytes = 0;
+    }
+
+    /**
+     * Split incoming text into newline-delimited frames.
+     * Linear in the bytes received: only the new chunk is scanned for '\n' and measured, so a
+     * multi-MB frame arriving in thousands of chunks is never re-scanned or re-measured as a whole.
+     */
     private handleChunk(chunk: string): void {
-        this.buffer += chunk;
+        let start = 0;
+        while (start < chunk.length) {
+            // A message handler may have closed the connection: drop the rest of the chunk
+            if (this.closeNotified) return;
 
-        if (Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes) {
-            const err = new Error(`NDJSON frame exceeded max limit (${this.maxLineBytes} bytes)`);
-            this.buffer = '';
-            this.emitError(err);
-            this.destroy();
-            return;
-        }
+            const newlineIdx = chunk.indexOf('\n', start);
+            const end = newlineIdx === -1 ? chunk.length : newlineIdx;
+            const piece = start === 0 && end === chunk.length ? chunk : chunk.slice(start, end);
 
-        let newlineIdx = this.buffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-            const rawLine = this.buffer.slice(0, newlineIdx).trim();
-            this.buffer = this.buffer.slice(newlineIdx + 1);
-            newlineIdx = this.buffer.indexOf('\n');
-
-            if (!rawLine) continue;
-
-            try {
-                const parsed = JSON.parse(rawLine) as TIn;
-                for (const handler of this.messageHandlers) {
-                    try { handler(parsed); } catch {}
-                }
-            } catch (parseErr: any) {
-                this.emitError(new Error(`Invalid NDJSON payload: ${parseErr?.message || parseErr}`));
+            this.pendingBytes += Buffer.byteLength(piece, 'utf8');
+            if (this.pendingBytes > this.maxLineBytes) {
+                const err = new Error(`NDJSON frame exceeded max limit (${this.maxLineBytes} bytes)`);
+                this.resetPending();
+                this.emitError(err);
+                this.destroy();
+                return;
             }
+
+            if (newlineIdx === -1) {
+                // Frame still incomplete: keep the piece until its newline arrives
+                this.pendingParts.push(piece);
+                return;
+            }
+
+            let rawLine = piece;
+            if (this.pendingParts.length > 0) {
+                this.pendingParts.push(piece);
+                rawLine = this.pendingParts.join('');
+            }
+            this.resetPending();
+            start = newlineIdx + 1;
+
+            this.dispatchLine(rawLine.trim());
+        }
+    }
+
+    private dispatchLine(rawLine: string): void {
+        if (!rawLine) return;
+        try {
+            const parsed = JSON.parse(rawLine) as TIn;
+            for (const handler of this.messageHandlers) {
+                try { handler(parsed); } catch {}
+            }
+        } catch (parseErr: any) {
+            this.emitError(new Error(`Invalid NDJSON payload: ${parseErr?.message || parseErr}`));
         }
     }
 

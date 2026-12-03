@@ -11,22 +11,8 @@ export class PrefabHeadlessTools {
     private resolver: AssetResolver = new AssetResolver();
 
     private resolveToDiskPath(assetPathOrUrl: string): string {
-        if (!assetPathOrUrl) return '';
-        if (fs.existsSync(assetPathOrUrl)) return assetPathOrUrl;
-
-        // Resolve db:// URL to absolute file path
-        if (assetPathOrUrl.startsWith('db://')) {
-            const projectRoot = this.getProjectRoot();
-            const rel = assetPathOrUrl.replace(/^db:\/\//, '');
-            const candidate = path.join(projectRoot, rel);
-            if (fs.existsSync(candidate)) return candidate;
-        }
-
-        // Try direct relative to project root
-        const candidate2 = path.join(this.getProjectRoot(), assetPathOrUrl);
-        if (fs.existsSync(candidate2)) return candidate2;
-
-        return assetPathOrUrl;
+        // '' when the path is not a .prefab / .scene inside this project's asset folders
+        return HeadlessEditTools.getInstance().resolveToDiskPath(assetPathOrUrl);
     }
 
     private getProjectRoot(): string {
@@ -83,95 +69,171 @@ export class PrefabHeadlessTools {
                 return { success: false, error: 'Failed to parse root nodes from one or both prefabs' };
             }
 
-            const ignored = new Set(args.ignoreProperties || ['_id', 'fileId', '__prefab', '_objFlags', '__editorExtras__']);
+            const ignored = new Set(args.ignoreProperties || ['_id', 'fileId', '__prefab', '_prefab', '_objFlags', '__editorExtras__']);
             const filterComp = args.filterComponents && args.filterComponents.length > 0
                 ? new Set(args.filterComponents.map(c => c.toLowerCase()))
                 : null;
+            const MAX_DIFFS = 300;
 
-            const sourceComps = sourceParser.getComponents(sourceRoot.id);
-            const targetComps = targetParser.getComponents(targetRoot.id);
+            // Every node of both files, keyed by its path below the root ("" is the root itself)
+            const indexNodes = (parser: PrefabAstParser, rootItem: { id: number; path: string }) => {
+                const byPath = new Map<string, number>();
+                const pathById = new Map<number, string>();
+                const walk = (id: number, relPath: string) => {
+                    // Two siblings with one name: keep them apart with an index so neither is skipped
+                    let key = relPath;
+                    for (let n = 2; byPath.has(key); n++) key = `${relPath}#${n}`;
+                    byPath.set(key, id);
+                    pathById.set(id, key);
+                    const node = parser.getItem(id);
+                    for (const ref of node?._children || []) {
+                        const child = ref && parser.getItem(ref.__id__);
+                        if (child) walk(ref.__id__, key ? `${key}/${child._name || `id_${ref.__id__}`}` : (child._name || `id_${ref.__id__}`));
+                    }
+                };
+                walk(rootItem.id, '');
+                return { byPath, pathById };
+            };
+            const sourceIndex = indexNodes(sourceParser, sourceRoot);
+            const targetIndex = indexNodes(targetParser, targetRoot);
 
-            const sourceCompMap = new Map<string, any>();
-            for (const c of sourceComps) {
-                const key = c.className || c.type;
-                if (!filterComp || filterComp.has(key.toLowerCase()) || filterComp.has(c.type.toLowerCase())) {
-                    sourceCompMap.set(key, c.comp);
+            // References are compared by what they point at, not by array position (ids differ between files)
+            const normalize = (parser: PrefabAstParser, pathById: Map<number, string>, value: any, depth: number = 0): any => {
+                if (value === null || value === undefined || typeof value !== 'object') return value;
+                if (depth > 8) return '[...]';
+                if (typeof value.__id__ === 'number') {
+                    const target = parser.getItem(value.__id__);
+                    if (!target) return { $missing: true };
+                    if (target.__type__ === 'cc.Node' || target.__type__ === 'cc.Scene') {
+                        return { $node: pathById.has(value.__id__) ? pathById.get(value.__id__) : `(outside)${target._name || ''}` };
+                    }
+                    if (target.node && typeof target.node.__id__ === 'number') {
+                        return { $component: target.__type__, $node: pathById.get(target.node.__id__) ?? '(outside)' };
+                    }
+                    return normalize(parser, pathById, target, depth + 1);
                 }
-            }
-
-            const targetCompMap = new Map<string, any>();
-            for (const c of targetComps) {
-                const key = c.className || c.type;
-                if (!filterComp || filterComp.has(key.toLowerCase()) || filterComp.has(c.type.toLowerCase())) {
-                    targetCompMap.set(key, c.comp);
+                if (Array.isArray(value)) return value.map(item => normalize(parser, pathById, item, depth + 1));
+                const out: Record<string, any> = {};
+                for (const key of Object.keys(value)) {
+                    if (ignored.has(key)) continue;
+                    out[key] = normalize(parser, pathById, value[key], depth + 1);
                 }
-            }
+                return out;
+            };
 
+            const nodesOnlyInSource: string[] = [];
+            const nodesOnlyInTarget: string[] = [];
             const sourceOnly: string[] = [];
             const targetOnly: string[] = [];
-            const commonComponents: string[] = [];
-            const propertyDiffs: Array<{ component: string; property: string; sourceValue: any; targetValue: any }> = [];
+            const identicalComponents: string[] = [];
+            const propertyDiffs: Array<{ node: string; component: string; property: string; sourceValue: any; targetValue: any }> = [];
+            let totalDiffs = 0;
+            const addDiff = (node: string, component: string, property: string, sourceValue: any, targetValue: any) => {
+                totalDiffs++;
+                if (propertyDiffs.length < MAX_DIFFS) propertyDiffs.push({ node: node || '(root)', component, property, sourceValue, targetValue });
+            };
+            const label = (nodePath: string, name: string) => (nodePath ? `${nodePath} › ${name}` : name);
 
-            for (const [key, comp] of sourceCompMap.entries()) {
-                if (targetCompMap.has(key)) {
-                    commonComponents.push(key);
-                    const targetComp = targetCompMap.get(key);
-                    const allKeys = new Set([...Object.keys(comp), ...Object.keys(targetComp)]);
+            for (const nodePath of targetIndex.byPath.keys()) {
+                if (!sourceIndex.byPath.has(nodePath)) nodesOnlyInTarget.push(nodePath);
+            }
 
-                    for (const prop of allKeys) {
-                        if (ignored.has(prop)) continue;
-                        const sVal = comp[prop];
-                        const tVal = targetComp[prop];
-                        const sJson = JSON.stringify(sVal);
-                        const tJson = JSON.stringify(tVal);
+            const NODE_FIELDS = ['_name', '_active', '_lpos', '_lrot', '_lscale', '_layer', '_mobility'];
+            for (const [nodePath, sourceId] of sourceIndex.byPath.entries()) {
+                const targetId = targetIndex.byPath.get(nodePath);
+                if (targetId === undefined) {
+                    nodesOnlyInSource.push(nodePath);
+                    continue;
+                }
+                const sourceNode = sourceParser.getItem(sourceId);
+                const targetNode = targetParser.getItem(targetId);
 
-                        if (sJson !== tJson) {
-                            propertyDiffs.push({
-                                component: key,
-                                property: prop,
-                                sourceValue: sourceParser.resolveValueWithPointers(sVal),
-                                targetValue: targetParser.resolveValueWithPointers(tVal)
-                            });
+                // Node fields (the two roots may be named differently; that is not a difference inside the tree)
+                if (!filterComp) {
+                    for (const field of NODE_FIELDS) {
+                        if (ignored.has(field) || (field === '_name' && nodePath === '')) continue;
+                        const sVal = normalize(sourceParser, sourceIndex.pathById, sourceNode[field]);
+                        const tVal = normalize(targetParser, targetIndex.pathById, targetNode[field]);
+                        if (JSON.stringify(sVal) !== JSON.stringify(tVal)) addDiff(nodePath, '(node)', field, sVal, tVal);
+                    }
+                }
+
+                // Components, paired by type and by order within the type
+                const keyed = (parser: PrefabAstParser, id: number) => {
+                    const seen = new Map<string, number>();
+                    const out = new Map<string, any>();
+                    for (const c of parser.getComponents(id)) {
+                        const name = c.className || c.type;
+                        if (filterComp && !filterComp.has(name.toLowerCase()) && !filterComp.has(c.type.toLowerCase())) continue;
+                        const count = seen.get(name) || 0;
+                        seen.set(name, count + 1);
+                        out.set(count === 0 ? name : `${name}#${count + 1}`, c.comp);
+                    }
+                    return out;
+                };
+                const sourceComps = keyed(sourceParser, sourceId);
+                const targetComps = keyed(targetParser, targetId);
+
+                for (const [name, comp] of sourceComps.entries()) {
+                    const other = targetComps.get(name);
+                    if (!other) {
+                        sourceOnly.push(label(nodePath, name));
+                        continue;
+                    }
+                    let same = true;
+                    for (const prop of new Set([...Object.keys(comp), ...Object.keys(other)])) {
+                        if (ignored.has(prop) || prop === 'node') continue;
+                        const sVal = normalize(sourceParser, sourceIndex.pathById, comp[prop]);
+                        const tVal = normalize(targetParser, targetIndex.pathById, other[prop]);
+                        if (JSON.stringify(sVal) !== JSON.stringify(tVal)) {
+                            same = false;
+                            addDiff(nodePath, name, prop, sVal, tVal);
                         }
                     }
-                } else {
-                    sourceOnly.push(key);
+                    if (same) identicalComponents.push(label(nodePath, name));
+                }
+                for (const name of targetComps.keys()) {
+                    if (!sourceComps.has(name)) targetOnly.push(label(nodePath, name));
                 }
             }
 
-            for (const key of targetCompMap.keys()) {
-                if (!sourceCompMap.has(key)) {
-                    targetOnly.push(key);
-                }
-            }
+            // Structure comparison (direct children of the root, kept for callers that read it)
+            const childNames = (parser: PrefabAstParser, rootNode: any) => (rootNode._children || []).map((ref: any) => {
+                const child = parser.getItem(ref.__id__);
+                return child?._name || `id_${ref.__id__}`;
+            });
+            const sourceChildren = childNames(sourceParser, sourceRoot.node);
+            const targetChildren = childNames(targetParser, targetRoot.node);
 
-            // Structure comparison (children)
-            const sourceChildren = (sourceRoot.node._children || []).map((ref: any) => {
-                const child = sourceParser.getItem(ref.__id__);
-                return child?._name || `id_${ref.__id__}`;
-            });
-            const targetChildren = (targetRoot.node._children || []).map((ref: any) => {
-                const child = targetParser.getItem(ref.__id__);
-                return child?._name || `id_${ref.__id__}`;
-            });
+            const identical = totalDiffs === 0 && nodesOnlyInSource.length === 0 && nodesOnlyInTarget.length === 0
+                && sourceOnly.length === 0 && targetOnly.length === 0;
 
             return {
                 success: true,
-                message: `Compared ${path.basename(sourceFile)} with ${path.basename(targetFile)}`,
+                message: identical
+                    ? `${path.basename(sourceFile)} and ${path.basename(targetFile)} are the same (${sourceIndex.byPath.size} nodes compared)`
+                    : `Compared ${path.basename(sourceFile)} with ${path.basename(targetFile)}: ${totalDiffs} property difference(s), `
+                        + `${nodesOnlyInSource.length + nodesOnlyInTarget.length} node(s) and ${sourceOnly.length + targetOnly.length} component(s) on one side only`,
                 data: {
                     source: path.basename(sourceFile),
                     target: path.basename(targetFile),
+                    identical,
+                    nodesCompared: sourceIndex.byPath.size - nodesOnlyInSource.length,
+                    structureDiff: {
+                        nodesOnlyInSource,
+                        nodesOnlyInTarget,
+                        sourceChildren,
+                        targetChildren,
+                        childrenMatch: nodesOnlyInSource.length === 0 && nodesOnlyInTarget.length === 0
+                    },
                     componentsDiff: {
                         sourceOnly,
                         targetOnly
                     },
-                    identicalComponents: commonComponents.filter(c => !propertyDiffs.some(p => p.component === c)),
+                    identicalComponentCount: identicalComponents.length,
                     propertyDiff: propertyDiffs,
-                    structureDiff: {
-                        sourceChildren,
-                        targetChildren,
-                        childrenMatch: JSON.stringify(sourceChildren) === JSON.stringify(targetChildren)
-                    }
+                    propertyDiffCount: totalDiffs,
+                    ...(totalDiffs > propertyDiffs.length ? { truncated: `Only the first ${MAX_DIFFS} of ${totalDiffs} property differences are listed; narrow with filterComponents` } : {})
                 }
             };
         } catch (error: any) {

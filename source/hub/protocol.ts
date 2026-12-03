@@ -1,3 +1,5 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ToolDefinition } from '../types';
@@ -11,8 +13,15 @@ export const DEFAULT_HUB_PORTS: Record<EngineFamily, number> = {
     '2x': 3122
 };
 
-export const DEFAULT_IDLE_SHUTDOWN_MS = 60_000;
+/**
+ * How long the Hub stays up with no editor AND no MCP client session before exiting.
+ * Overridable via `--idle-ms` / PTS_MCP_HUB_IDLE_MS (0 or negative disables auto-shutdown).
+ */
+export const DEFAULT_IDLE_SHUTDOWN_MS = 10 * 60_000;
 export const DEFAULT_RPC_TIMEOUT_MS = 120_000;
+
+/** HTTP header carrying the Hub control token (see HubRegistryInfo.controlToken). */
+export const HUB_TOKEN_HEADER = 'X-Hub-Token';
 
 export interface ConnectedEditorSummary {
     projectId: string;
@@ -40,6 +49,13 @@ export interface HubRegistryInfo {
     startedAt: number;
     updatedAt: number;
     connectedEditors: ConnectedEditorSummary[];
+    /** Fingerprint of the compiled hub code this daemon loaded (see getHubBuildId). */
+    buildId?: string;
+    /**
+     * Secret of this Hub process. Required in the X-Hub-Token header by /hub/shutdown and by
+     * every HTTP request that carries an Origin header (i.e. every request issued by a web page).
+     */
+    controlToken?: string;
 }
 
 export type HubRpcMethod =
@@ -57,6 +73,8 @@ export interface EditorRegisterMessage {
     engineFamily: EngineFamily;
     engineVersion: string;
     extensionVersion: string;
+    /** Fingerprint of the hub code shipped with this editor's extension copy (optional: older editors omit it). */
+    hubBuildId?: string;
     pid: number;
     activeScene?: string;
     tools: ToolDefinition[];
@@ -102,6 +120,8 @@ export interface HubRegisteredMessage {
     hubPid: number;
     hubPort: number;
     hubVersion: string;
+    /** Fingerprint of the hub code the daemon is running (optional: older hubs omit it). */
+    hubBuildId?: string;
     baseUrl: string;
     scopedUrl: string;
     roster: ConnectedEditorSummary[];
@@ -213,4 +233,56 @@ export function getHubLogPath(family: EngineFamily, port?: number): string {
 export function getHubLockPath(family: EngineFamily, port?: number): string {
     const suffix = getHubInstanceSuffix(family, port);
     return path.join(getHubDataDir(), `hub-${suffix}.spawn.lock`);
+}
+
+// Every extension module the daemon process loads (paths relative to the compiled hub folder)
+const HUB_BUILD_FILES = [
+    'hub-daemon.js',
+    'hub-router.js',
+    'protocol.js',
+    'ndjson-socket.js',
+    '../constants.js',
+    '../utils/json-utils.js',
+    '../utils/schema-compat.js'
+];
+
+/**
+ * Fingerprint of the compiled hub code found in `hubDir` (defaults to this module's folder).
+ * The extension version only changes on a release, so it cannot tell a freshly rebuilt
+ * extension from the code a long-running detached Hub loaded earlier; this hash can.
+ * Read from disk on every call: the daemon calls it once at startup (= the code it loaded),
+ * editors call it when registering (= the code a restarted Hub would load).
+ * Returns '' when nothing could be read.
+ */
+export function getHubBuildId(hubDir: string = __dirname): string {
+    const hash = crypto.createHash('sha1');
+    let found = 0;
+    for (const name of HUB_BUILD_FILES) {
+        try {
+            const content = fs.readFileSync(path.join(hubDir, name));
+            hash.update(name);
+            hash.update(content);
+            found++;
+        } catch {}
+    }
+    return found > 0 ? hash.digest('hex').slice(0, 12) : '';
+}
+
+/**
+ * Describe a hub/editor code mismatch, or return null when both run the same code.
+ * Build ids are only compared when both sides reported one.
+ */
+export function describeHubVersionMismatch(
+    hub: { version: string; buildId?: string; pid?: number },
+    editor: { version: string; buildId?: string; label?: string }
+): string | null {
+    const versionDiffers = Boolean(hub.version && editor.version && hub.version !== editor.version);
+    const buildDiffers = Boolean(hub.buildId && editor.buildId && hub.buildId !== editor.buildId);
+    if (!versionDiffers && !buildDiffers) return null;
+
+    const hubDesc = `v${hub.version}${buildDiffers ? ` (build ${hub.buildId})` : ''}`;
+    const editorDesc = `v${editor.version}${buildDiffers ? ` (build ${editor.buildId})` : ''}`;
+    const hubLabel = hub.pid ? `Hub (PID ${hub.pid})` : 'Hub';
+    const editorLabel = editor.label ? `editor '${editor.label}'` : 'editor';
+    return `${hubLabel} runs ${hubDesc}, ${editorLabel} has ${editorDesc}: restart the hub to load the new code.`;
 }

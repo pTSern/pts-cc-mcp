@@ -66,15 +66,51 @@ function ensureCoreNodeModules() {
     }
 }
 
+// dist/ is not committed, so it must be rebuilt whenever the sources are newer than the last build
+// (after a `git pull` of this extension, or a local edit). Returns a reason, or null when dist is current.
+function findBuildReason() {
+    if (!fs.existsSync(mainJsPath)) return 'dist/main.js not found';
+    try {
+        const builtAt = fs.statSync(mainJsPath).mtimeMs;
+        const inputs = ['tsconfig.json', 'base.tsconfig.json', 'package.json'].map(name => path.join(rootDir, name));
+        const walk = dir => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith('.ts')) inputs.push(full);
+            }
+        };
+        walk(path.join(rootDir, 'source'));
+        for (const file of inputs) {
+            if (fs.existsSync(file) && fs.statSync(file).mtimeMs > builtAt) {
+                return `${path.relative(rootDir, file).split(path.sep).join('/')} is newer than dist/main.js`;
+            }
+        }
+    } catch (err) {
+        console.warn(`[${EXT_NAME} Bootstrap] Could not compare source and dist timestamps:`, err);
+    }
+    return null;
+}
+
 const coreReady = ensureCoreNodeModules();
 
-if (coreReady && !fs.existsSync(mainJsPath)) {
-    console.log(`[${EXT_NAME} Bootstrap] dist/main.js not found. Auto-building...`);
+const buildReason = coreReady ? findBuildReason() : null;
+if (buildReason) {
+    // Synchronous on purpose: the editor needs `methods` as soon as this file has been required.
+    console.log(`[${EXT_NAME} Bootstrap] ${buildReason}. Building (this blocks the editor for a few seconds)...`);
     const tscBin = path.join(nodeModulesPath, 'typescript', 'bin', 'tsc');
-    if (fs.existsSync(tscBin)) {
-        spawnSync(process.execPath, [tscBin, '--project', 'tsconfig.json'], { cwd: rootDir, stdio: 'inherit' });
-    } else {
-        runCmd('npm', ['run', 'build']);
+    const built = fs.existsSync(tscBin)
+        ? spawnSync(process.execPath, [tscBin, '--project', 'tsconfig.json'], { cwd: rootDir, stdio: 'inherit' }).status === 0
+        : runCmd('npm', ['run', 'build']);
+    if (!built) {
+        console.error(
+            `[${EXT_NAME} Bootstrap] Build reported errors. ` +
+            (fs.existsSync(mainJsPath) ? 'Loading whatever is in dist/.' : 'dist/main.js is missing, the extension cannot load.')
+        );
+    } else if (fs.existsSync(mainJsPath)) {
+        // tsc leaves unchanged outputs untouched; mark the build as current so it is not repeated next start
+        const now = new Date();
+        try { fs.utimesSync(mainJsPath, now, now); } catch (_) {}
     }
 }
 
@@ -99,14 +135,5 @@ exports.unload = function() {
     }
 };
 
-exports.methods = new Proxy({}, {
-    get(target, prop) {
-        if (mainModule && mainModule.methods && mainModule.methods[prop]) {
-            return mainModule.methods[prop];
-        }
-        return undefined;
-    },
-    has(target, prop) {
-        return !!(mainModule && mainModule.methods && prop in mainModule.methods);
-    }
-});
+// dist/main.js is required synchronously above, so its methods can be exposed as they are.
+exports.methods = (mainModule && mainModule.methods) || {};

@@ -7,14 +7,18 @@ import { ToolDefinition } from '../types';
 import {
     ConnectedEditorSummary,
     DEFAULT_HUB_PORTS,
+    describeHubVersionMismatch,
     EditorToHubMessage,
     EngineFamily,
     formatDisplayPath,
+    getHubBuildId,
     getHubDataDir,
     getHubLockPath,
     getHubPipePath,
     getHubRegistryPath,
     HUB_PROTOCOL_VERSION,
+    HUB_TOKEN_HEADER,
+    HubRegisteredMessage,
     HubRpcRequestMessage,
     HubToEditorMessage,
     sanitizeProjectId
@@ -50,6 +54,8 @@ export interface EditorHubState {
     hubPid: number;
     hubPort: number;
     hubVersion: string;
+    /** Set when the running Hub was started from other code than this editor's extension (restart the Hub). */
+    hubVersionWarning: string | null;
     assignedProjectId: string;
     requestedProjectId: string;
     projectPath: string;
@@ -75,6 +81,8 @@ export class EditorHubClient {
     private reconnectTimer: NodeJS.Timeout | null = null;
     private reconnectAttempt: number = 0;
     private consecutiveSpawnFailures: number = 0;
+    private cachedControlToken: string = '';
+    private cachedControlTokenHubPid: number = 0;
 
     private state: EditorHubState;
 
@@ -94,6 +102,7 @@ export class EditorHubClient {
             hubPid: 0,
             hubPort: this.config.port,
             hubVersion: '',
+            hubVersionWarning: null,
             assignedProjectId: slug,
             requestedProjectId: slug,
             projectPath: this.config.projectPath,
@@ -168,6 +177,7 @@ export class EditorHubClient {
         }
         this.state.connected = false;
         this.state.connecting = false;
+        this.state.hubVersionWarning = null;
     }
 
     public async reconnectNow(): Promise<void> {
@@ -199,6 +209,55 @@ export class EditorHubClient {
         if (wasDesired) {
             await this.connect();
         }
+    }
+
+    /**
+     * Control token of the running Hub, read from its registry file ('' when unavailable).
+     * The Hub requires it in the X-Hub-Token header for /hub/shutdown and for every HTTP request
+     * that carries an Origin header, i.e. any fetch() issued by an editor panel (renderer).
+     * The token never changes during the life of a Hub process, so it is cached per Hub PID.
+     */
+    public getHubControlToken(): string {
+        const hubPid = this.state.connected ? this.state.hubPid : 0;
+        if (hubPid && this.cachedControlToken && this.cachedControlTokenHubPid === hubPid) {
+            return this.cachedControlToken;
+        }
+        try {
+            const regPath = getHubRegistryPath(this.config.engineFamily, this.config.port);
+            if (fs.existsSync(regPath)) {
+                const info = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+                if (typeof info.controlToken === 'string' && info.controlToken) {
+                    if (hubPid && info.hubPid === hubPid) {
+                        this.cachedControlToken = info.controlToken;
+                        this.cachedControlTokenHubPid = hubPid;
+                    }
+                    return info.controlToken;
+                }
+            }
+        } catch {}
+        return '';
+    }
+
+    /** Folder of the compiled hub code this editor would start a Hub from. */
+    private getHubCodeDir(): string {
+        return path.dirname(this.config.daemonEntryPath || path.join(__dirname, 'hub-daemon.js'));
+    }
+
+    /**
+     * A detached Hub keeps running the code it was started with, even after this extension was
+     * updated or rebuilt. Compare what the Hub reports with this editor's own extension.
+     */
+    private detectStaleHub(msg: HubRegisteredMessage, ownBuildId: string): string | null {
+        const mismatch = describeHubVersionMismatch(
+            { version: msg.hubVersion, buildId: msg.hubBuildId, pid: msg.hubPid },
+            { version: this.config.extensionVersion, buildId: ownBuildId, label: msg.assignedProjectId }
+        );
+        if (mismatch) return mismatch;
+        if (ownBuildId && !msg.hubBuildId) {
+            // Hubs started from code older than the build-id handshake do not report one
+            return `Hub (PID ${msg.hubPid}) runs v${msg.hubVersion} from an older build that reports no build id, editor '${msg.assignedProjectId}' has v${this.config.extensionVersion} (build ${ownBuildId}): restart the hub to load the new code.`;
+        }
+        return null;
     }
 
     public notifyToolsChanged(activeScene?: string): void {
@@ -292,6 +351,8 @@ export class EditorHubClient {
 
         const tools = this.delegate.getTools();
         const requestedSlug = sanitizeProjectId(this.config.requestedProjectId, this.config.projectPath);
+        // Read from disk now: this is the code a (re)started Hub would load
+        const ownHubBuildId = getHubBuildId(this.getHubCodeDir());
 
         try {
             await new Promise<void>((resolve, reject) => {
@@ -322,6 +383,7 @@ export class EditorHubClient {
                         this.state.hubPid = msg.hubPid;
                         this.state.hubPort = msg.hubPort;
                         this.state.hubVersion = msg.hubVersion;
+                        this.state.hubVersionWarning = this.detectStaleHub(msg, ownHubBuildId);
                         this.state.assignedProjectId = msg.assignedProjectId;
                         this.state.baseUrl = msg.baseUrl;
                         this.state.scopedUrl = msg.scopedUrl;
@@ -361,6 +423,7 @@ export class EditorHubClient {
                     engineFamily: this.config.engineFamily,
                     engineVersion: this.config.engineVersion,
                     extensionVersion: this.config.extensionVersion,
+                    hubBuildId: ownHubBuildId,
                     pid: process.pid,
                     activeScene,
                     tools,
@@ -382,6 +445,9 @@ export class EditorHubClient {
         console.log(
             `[MCPHubClient] ✅ Connected to ${this.config.engineFamily} Hub (PID ${this.state.hubPid}, :${this.state.hubPort}) as '${this.state.assignedProjectId}' -> ${this.state.scopedUrl}`
         );
+        if (this.state.hubVersionWarning) {
+            console.warn(`[MCPHubClient] ⚠️ ${this.state.hubVersionWarning}`);
+        }
     }
 
     private handleHubMessage(
@@ -622,16 +688,7 @@ export class EditorHubClient {
     }
 
     private httpPostShutdown(): Promise<void> {
-        let token = '';
-        try {
-            const regPath = getHubRegistryPath(this.config.engineFamily, this.config.port);
-            if (fs.existsSync(regPath)) {
-                const info = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-                if (typeof info.controlToken === 'string') {
-                    token = info.controlToken;
-                }
-            }
-        } catch {}
+        const token = this.getHubControlToken();
 
         return new Promise((resolve) => {
             const req = http.request(
@@ -640,7 +697,7 @@ export class EditorHubClient {
                     port: this.config.port,
                     path: '/hub/shutdown',
                     method: 'POST',
-                    headers: token ? { 'X-Hub-Token': token } : {},
+                    headers: token ? { [HUB_TOKEN_HEADER]: token } : {},
                     timeout: 1_500
                 },
                 (res) => {

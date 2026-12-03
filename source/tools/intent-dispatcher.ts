@@ -54,8 +54,11 @@ export class IntentDispatcher {
                         targetFile: { type: 'string', description: 'Target .scene or .prefab file path for headless operations' },
                         sceneName: { type: 'string', description: 'New scene name (for create action)' },
                         savePath: { type: 'string', description: 'Save location path (e.g. "db://assets/scenes/NewScene.scene")' },
-                        path: { type: 'string', description: 'Destination path (for save_as action)' },
-                        includeComponents: { type: 'boolean', default: false, description: 'Include component details in hierarchy' },
+                        path: { type: 'string', description: 'save_as: db:// URL of the new asset; the open scene (with unsaved changes) is written there as a copy' },
+                        overwrite: { type: 'boolean', default: false, description: 'save_as: replace an existing asset at path' },
+                        saveChanges: { type: 'boolean', default: false, description: 'open / close: save the open scene first when it has unsaved changes (otherwise the call is refused, to avoid the blocking save dialog of the editor)' },
+                        includeComponents: { type: 'boolean', default: false, description: 'hierarchy: add the component types of every node. inspect: on by default' },
+                        includeProperties: { type: 'boolean', default: false, description: 'inspect: also return every component property value (large)' },
                         filterNode: { type: 'string', description: 'Filter hierarchy inspect to specific node name or UUID' },
                         maxDepth: { type: 'number', default: 10, description: 'Maximum depth for hierarchy tree' },
                         name: { type: 'string', description: 'Script target extension or method name' },
@@ -63,8 +66,8 @@ export class IntentDispatcher {
                         uuid: { type: 'string', description: 'Component or node UUID' },
                         args: { type: 'array', default: [], description: 'Arguments array for script or method' },
                         code: { type: 'string', description: 'JavaScript code snippet to execute inside the active Scene Facade via eval_script' },
-                        operations: { type: 'array', description: 'Chain operations for edit_headless action' },
-                        chain: { type: 'array', description: 'Chain operations for edit_headless action' },
+                        operations: { type: 'array', items: { type: 'object' }, description: 'Chain operations for edit_headless action' },
+                        chain: { type: 'array', items: { type: 'object' }, description: 'Chain operations for edit_headless action' },
                         dryRun: { type: 'boolean', default: false, description: 'Simulate headless modifications without saving to disk' }
                     },
                     required: ['action']
@@ -152,6 +155,7 @@ export class IntentDispatcher {
                         componentPath: { type: 'string', description: 'Full component path (e.g. "Canvas/Button/cc.Button") for invoke_method' },
                         componentType: { type: 'string', description: 'Component class name (e.g. "cc.Sprite", "cc.Label", "cc.Button", "cc.Widget", "cc.Layout", "cc.UITransform") or custom @ccclass name' },
                         componentIndex: { type: 'number', description: 'Index if multiple components of same type exist' },
+                        includeProperties: { type: 'boolean', default: false, description: 'get: return property values for every component (default: values only when componentType or property is given, otherwise property names)' },
                         method: { type: 'string', description: 'Method name for invoke_method action' },
                         args: { type: 'array', description: 'Method arguments for invoke_method action' },
                         command: { type: 'string', enum: ['play', 'pause', 'stop', 'restart', 'query', 'set_speed'], description: 'Command for particle_control action' },
@@ -167,7 +171,7 @@ export class IntentDispatcher {
                         customEventData: { type: 'string', description: 'Custom event data string' },
                         className: { type: 'string', description: 'Class name to inspect for query_class_info' },
                         category: { type: 'string', description: 'Component category filter for list_types' },
-                        autoSave: { type: 'boolean', default: true, description: 'Automatically save scene after update' },
+                        autoSave: { type: 'boolean', default: false, description: 'update: also save the scene after a successful update' },
                         operations: { type: 'array', description: 'Chain operations array for edit_headless action' },
                         chain: { type: 'array', description: 'Chain operations array for edit_headless action' },
                         dryRun: { type: 'boolean', default: false, description: 'Simulate headless modifications without saving to disk' }
@@ -236,7 +240,7 @@ export class IntentDispatcher {
                         },
                         targetFile: { type: 'string', description: 'Target .prefab or .scene file path for headless direct UI tree creation' },
                         parent: { type: 'string', description: 'Parent node UUID, path, or "Canvas"' },
-                        tree: { type: 'object', description: 'Declarative JSON tree node definition' },
+                        tree: { type: 'object', description: 'Declarative JSON tree: { name, type: "panel"|"button"|"label"|"empty", size, position, anchor, sprite, label, button, widget, layout, components: [{ type, properties }], children: [...] }' },
                         title: { type: 'string', description: 'Dialog header title' },
                         width: { type: 'number', description: 'Container width' },
                         height: { type: 'number', description: 'Container height' },
@@ -249,7 +253,7 @@ export class IntentDispatcher {
                         nodeUuid: { type: 'string', description: 'Target node UUID' },
                         alignFlags: { type: 'number', description: 'Widget align flags (15: Full Stretch)' },
                         layoutType: { type: 'string', enum: ['NONE', 'HORIZONTAL', 'VERTICAL', 'GRID'] },
-                        autoSave: { type: 'boolean', default: true },
+                        autoSave: { type: 'boolean', default: false, description: 'Also save the scene after a successful build' },
                         dryRun: { type: 'boolean', default: false, description: 'Simulate headless UI building without saving to disk' }
                     },
                     required: ['action']
@@ -330,9 +334,10 @@ export class IntentDispatcher {
                         deep: { type: 'boolean', default: true, description: 'Deep reference scan' },
                         detectBroken: { type: 'boolean', default: true, description: 'Detect broken/missing external UUID references' },
                         assetPath: { type: 'string', description: 'Smart asset path to resolve (e.g. "db://assets/textures/hero.png@spriteFrame")' },
-                        ccType: { type: 'string', description: 'Filter assets by Cocos class (e.g. "cc.ImageAsset", "cc.Prefab", "cc.Material")' },
-                        pattern: { type: 'string', description: 'Search pattern (e.g. "db://assets/**/*.png")' },
+                        ccType: { type: 'string', description: 'query: filter assets by Cocos class (e.g. "cc.ImageAsset", "cc.Prefab", "cc.Material")' },
+                        pattern: { type: 'string', description: 'query: glob pattern (e.g. "db://assets/**/*.png"). Defaults to everything under folder' },
                         folder: { type: 'string', default: 'db://assets', description: 'Folder to query' },
+                        limit: { type: 'number', default: 200, description: 'query: maximum number of assets returned' },
                         urls: { type: 'array', items: { type: 'string' }, description: 'URLs to delete' },
                         assets: { type: 'array', description: 'Assets to import [{ sourcePath, targetUrl }]' },
                         overwrite: { type: 'boolean', default: false, description: 'Overwrite existing files' },
@@ -428,7 +433,7 @@ export class IntentDispatcher {
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get_info', 'get_settings', 'update_settings', 'run', 'build', 'open_build_panel', 'compile_watch', 'preview_state', 'preview_start', 'preview_stop', 'preview_pause', 'preview_resume', 'check_typescript', 'compile_extension', 'reload_extension'],
+                            enum: ['get_info', 'get_settings', 'run', 'build', 'open_build_panel', 'compile_watch', 'preview_state', 'preview_start', 'preview_stop', 'preview_pause', 'preview_resume', 'check_typescript', 'compile_extension', 'reload_extension'],
                             description: 'Project action opcode: includes in-editor preview toolbar controls, TypeScript checks, extension compiling & hot-reloading'
                         },
                         mode: { type: 'string', enum: ['gameView', 'browser', 'simulator'], default: 'gameView', description: 'Preview mode for preview_start action' },
@@ -469,7 +474,7 @@ export class IntentDispatcher {
                         focus: { type: 'boolean', default: true, description: 'Focus camera on selected nodes' },
                         clear: { type: 'boolean', default: false, description: 'Clear current editor selection' },
                         nodeUuid: { type: 'string', description: 'Node UUID to focus camera on' },
-                        viewMode: { type: 'string', enum: ['2D', '3D', 'top', 'front', 'left'] },
+                        viewMode: { type: 'string', enum: ['2D', '3D'], description: 'Scene view mode for camera_view (omit to read the current mode)' },
                         visible: { type: 'boolean', description: 'Grid visibility' },
                         mode: { type: 'string', enum: ['position', 'rotation', 'scale', 'rect'], description: 'Gizmo transform mode' },
                         imagePath: { type: 'string', description: 'Reference image file path' },
@@ -494,8 +499,8 @@ export class IntentDispatcher {
                         },
                         nodeUuid: { type: 'string', description: 'Target node UUID' },
                         spineAssetPath: { type: 'string', description: 'Spine skeleton asset path (e.g. "db://assets/spine/hero.json")' },
-                        defaultAnimation: { type: 'string', description: 'Initial animation name (e.g. "idle", "walk")' },
-                        defaultSkin: { type: 'string', default: 'default', description: 'Initial skin name' },
+                        defaultAnimation: { type: 'string', description: 'Animation name (e.g. "idle", "walk"): initial animation for setup_rig, the animation to set for set_animation' },
+                        defaultSkin: { type: 'string', default: 'default', description: 'Skin name: initial skin for setup_rig, the skin to set for set_skin' },
                         loop: { type: 'boolean', default: true, description: 'Loop animation' },
                         premultipliedAlpha: { type: 'boolean', default: true },
                         useFastSpine: { type: 'boolean', default: false, description: 'Use high-performance FastSpine component' }
@@ -518,10 +523,9 @@ export class IntentDispatcher {
                         },
                         samples: { type: 'number', default: 1, description: 'Number of metric samples to average for profiler_snapshot' },
                         detectStall: { type: 'boolean', default: true, description: 'Detect game stalls or long frames (> 100ms)' },
-                        limit: { type: 'number', default: 50, description: 'Log count limit' },
-                        filter: { type: 'string', description: 'Filter pattern or level (error, warn, info)' },
-                        logType: { type: 'string', enum: ['project', 'editor'], default: 'project' },
-                        lines: { type: 'number', default: 100 }
+                        limit: { type: 'number', default: 50, description: 'get_logs: number of latest console entries to return (max 500)' },
+                        filter: { type: 'string', description: 'A level (error, warn, info, log) or any text to match in the message' },
+                        lines: { type: 'number', default: 100, description: 'read_log_file: number of latest raw log lines to return (max 2000)' }
                     },
                     required: ['action']
                 }
@@ -536,12 +540,13 @@ export class IntentDispatcher {
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['get', 'set', 'backup'],
-                            description: 'Preferences action opcode'
+                            enum: ['get', 'set', 'reset', 'open_panel', 'list_categories', 'backup'],
+                            description: 'Preferences action opcode: get/set one value, reset a category, open the Preferences panel, list categories, or export a backup'
                         },
-                        key: { type: 'string', description: 'Preference key' },
-                        value: { description: 'Preference value' },
-                        category: { type: 'string', description: 'Preference category' }
+                        category: { type: 'string', description: 'Preference category = registered package name (e.g. "general", "engine", "builder"). For open_panel: the tab to show' },
+                        key: { type: 'string', description: 'Preference key inside the category (dot path). Omit with "get" to read the whole category' },
+                        value: { description: 'Preference value for set' },
+                        scope: { type: 'string', enum: ['global', 'local', 'default'], default: 'global', description: 'Preference scope' }
                     },
                     required: ['action']
                 }
@@ -556,10 +561,10 @@ export class IntentDispatcher {
                     properties: {
                         action: {
                             type: 'string',
-                            enum: ['subscribe', 'emit', 'history', 'clear'],
-                            description: 'Broadcast action opcode'
+                            enum: ['subscribe', 'unsubscribe', 'listeners', 'emit', 'history', 'clear'],
+                            description: 'Broadcast action opcode: subscribe/unsubscribe a channel, list subscribed channels, emit a broadcast, read or clear the captured history'
                         },
-                        channel: { type: 'string', description: 'Event channel name' },
+                        channel: { type: 'string', description: 'Broadcast message name (e.g. "scene:ready", "asset-db:asset-change"). Filters history when given' },
                         data: { description: 'Payload data to broadcast' },
                         limit: { type: 'number', default: 50 }
                     },
@@ -652,8 +657,7 @@ export class IntentDispatcher {
                         },
                         url: {
                             type: 'string',
-                            default: 'http://127.0.0.1:7456',
-                            description: 'Target game preview URL (default: http://127.0.0.1:7456)'
+                            description: 'Target game preview URL. Default: the preview URL of THIS project, asked from its editor'
                         },
                         viewportWidth: {
                             type: 'number',
@@ -873,6 +877,37 @@ export class IntentDispatcher {
         return await this.dispatchLegacyTool(toolName, args);
     }
 
+    /** Explicit answer for an action that no branch handles (never fall through to another operation). */
+    private unknownAction(toolName: string, action: any): ToolResponse {
+        const tool = this.getIntentTools().find(t => t.name === toolName);
+        const valid: string[] = tool?.inputSchema?.properties?.action?.enum || [];
+        const list = valid.length > 0 ? ` Valid actions: ${valid.join(', ')}` : '';
+        return {
+            success: false,
+            error: action === undefined || action === null || action === ''
+                ? `${toolName} requires an "action".${list}`
+                : `Unknown ${toolName} action "${action}".${list}`
+        };
+    }
+
+    /**
+     * Resolve the target node of a live (editor) action: an explicit UUID wins, otherwise a hierarchy path
+     * ("Canvas/Panel") is looked up in the open scene.
+     */
+    private async resolveLiveNode(args: any, uuidKeys: string[], pathKeys: string[]): Promise<{ uuid?: string; error?: string }> {
+        for (const key of uuidKeys) {
+            if (typeof args?.[key] === 'string' && args[key].trim()) return { uuid: args[key].trim() };
+        }
+        for (const key of pathKeys) {
+            if (typeof args?.[key] === 'string' && args[key].trim()) {
+                const found = await this.tools['node'].handleNodeQuery({ action: 'find_by_path', path: args[key].trim() });
+                if (found?.success && found.data?.uuid) return { uuid: found.data.uuid };
+                return { error: found?.error || `Node not found: "${args[key]}"` };
+            }
+        }
+        return {};
+    }
+
     private async dispatchIntent(toolName: string, args: any): Promise<ToolResponse> {
         const action = args?.action;
 
@@ -895,7 +930,7 @@ export class IntentDispatcher {
                 if (!sceneTools) throw new Error('Scene tools not initialized');
 
                 if (action === 'hierarchy') {
-                    return await sceneTools.getSceneHierarchy(args?.includeComponents);
+                    return await sceneTools.getSceneHierarchy(args?.includeComponents, args?.maxDepth);
                 }
                 if (action === 'inspect') {
                     return await sceneTools.inspectScene(args);
@@ -919,12 +954,10 @@ export class IntentDispatcher {
                 const nodeTools = this.tools['node'];
                 if (!nodeTools) throw new Error('Node tools not initialized');
 
-                const hasTargetFile = Boolean(args?.targetFile || args?.scenePath || args?.prefabPath || args?.file);
-                if (hasTargetFile || action?.endsWith('_headless') || action === 'edit_headless') {
+                // File (headless) editing is chosen explicitly: by a *_headless action or by targetFile
+                if (action?.endsWith('_headless') || action === 'edit_headless' || args?.targetFile || args?.file) {
                     return await nodeTools.execute('node_manage', args);
                 }
-
-                const targetUuid = args?.nodeUuid || args?.uuid;
 
                 if (action === 'query') {
                     const queryType = args?.queryType || 'find_by_name';
@@ -932,18 +965,58 @@ export class IntentDispatcher {
                         action: queryType,
                         name: args?.name,
                         pattern: args?.name || args?.path,
-                        uuid: targetUuid,
+                        path: args?.path || args?.nodePath,
+                        uuid: args?.nodeUuid || args?.uuid,
                         maxDepth: args?.maxDepth
                     });
                 }
-                if (action === 'create' || action === 'delete' || action === 'duplicate') {
+                if (action === 'create') {
                     return await nodeTools.handleNodeLifecycle({
                         action,
                         name: args?.name,
-                        parent: args?.parentUuid,
-                        uuid: targetUuid,
-                        is2D: args?.is2D
+                        parentUuid: args?.parentUuid,
+                        parentPath: args?.parentPath,
+                        position: args?.position,
+                        rotation: args?.rotation,
+                        scale: args?.scale,
+                        size: args?.size,
+                        anchor: args?.anchor,
+                        active: args?.active,
+                        is2D: args?.is2D,
+                        components: args?.components,
+                        assetPath: args?.assetPath,
+                        assetUuid: args?.assetUuid
                     });
+                }
+                if (action === 'find_nodes') {
+                    return await nodeTools.handleFindNodes(args);
+                }
+                if (action === 'node_tree') {
+                    return await nodeTools.handleNodeTree(args);
+                }
+                if (action === 'emit_event') {
+                    return await nodeTools.handleEmitNodeEvent(args);
+                }
+                if (action === 'simulate_click') {
+                    const compTools = this.tools['component'];
+                    if (!compTools) throw new Error('Component tools not initialized');
+                    return await compTools.handleSimulateButtonClick(args);
+                }
+
+                const liveActions = ['delete', 'duplicate', 'transform', 'reparent', 'set_active', 'clipboard'];
+                if (!liveActions.includes(action)) {
+                    return this.unknownAction('node_manage', action);
+                }
+
+                const target = await this.resolveLiveNode(args, ['nodeUuid', 'uuid'], ['nodePath', 'path']);
+                if (target.error) return { success: false, error: target.error };
+                const targetUuid = target.uuid;
+                if (!targetUuid && !(action === 'clipboard' && args?.clipboardAction === 'paste')) {
+                    return { success: false, error: `${action} requires nodeUuid or nodePath` };
+                }
+
+                if (action === 'delete' || action === 'duplicate') {
+                    return await nodeTools.handleNodeLifecycle({ action, uuid: targetUuid });
                 }
                 if (action === 'transform') {
                     return await nodeTools.handleNodeTransform({
@@ -956,74 +1029,43 @@ export class IntentDispatcher {
                     });
                 }
                 if (action === 'reparent') {
+                    const parent = await this.resolveLiveNode(args, ['newParentUuid', 'parentUuid'], ['newParentPath', 'parentPath']);
+                    if (parent.error) return { success: false, error: `New parent: ${parent.error}` };
+                    if (!parent.uuid) return { success: false, error: 'reparent requires newParentUuid or newParentPath' };
                     return await nodeTools.handleNodeHierarchy({
                         action: 'move',
                         nodeUuid: targetUuid,
-                        newParentUuid: args?.newParentUuid || args?.parentUuid
+                        newParentUuid: parent.uuid,
+                        keepWorldTransform: args?.keepWorldTransform
                     });
                 }
                 if (action === 'set_active') {
                     return await nodeTools.handleNodePropertyManagement({
                         action: 'set_active',
-                        nodeUuid: targetUuid,
+                        uuid: targetUuid,
                         active: args?.active
                     });
                 }
-                if (action === 'clipboard') {
-                    return await nodeTools.handleNodeClipboard({
-                        action: args?.clipboardAction || 'copy',
-                        nodeUuid: targetUuid
-                    });
-                }
-                if (action === 'emit_event') {
-                    return await nodeTools.handleEmitNodeEvent(args);
-                }
-                if (action === 'simulate_click') {
-                    const compTools = this.tools['component'];
-                    if (compTools) return await compTools.handleSimulateButtonClick(args);
-                }
-                if (action === 'find_nodes') {
-                    return await nodeTools.handleFindNodes(args);
-                }
-                if (action === 'node_tree') {
-                    return await nodeTools.handleNodeTree(args);
-                }
-                return await nodeTools.handleNodeTransform({ uuid: targetUuid, ...args });
+                // clipboard
+                return await nodeTools.handleNodeClipboard({
+                    action: args?.clipboardAction || 'copy',
+                    uuids: targetUuid,
+                    target: args?.parentUuid || args?.newParentUuid || targetUuid,
+                    keepWorldTransform: args?.keepWorldTransform
+                });
             }
 
             case 'component_manage': {
                 const compTools = this.tools['component'];
                 if (!compTools) throw new Error('Component tools not initialized');
 
-                const hasTargetFile = Boolean(args?.targetFile || args?.scenePath || args?.prefabPath || args?.file);
-                if (hasTargetFile || action?.endsWith('_headless') || action === 'edit_headless') {
+                // File (headless) editing is chosen explicitly: by a *_headless action or by targetFile
+                if (action?.endsWith('_headless') || action === 'edit_headless' || args?.targetFile || args?.file) {
                     return await compTools.execute('component_manage', args);
                 }
 
-                if (action === 'add' || action === 'remove') {
-                    return await compTools.handleComponentManage({
-                        action,
-                        nodeUuid: args?.nodeUuid,
-                        componentType: args?.componentType,
-                        componentIndex: args?.componentIndex
-                    });
-                }
-                if (action === 'get' || action === 'list_types') {
-                    return await compTools.handleComponentQuery({
-                        action: action === 'list_types' ? 'available_types' : 'list',
-                        nodeUuid: args?.nodeUuid,
-                        componentType: args?.componentType,
-                        category: args?.category
-                    });
-                }
-                if (action === 'set_property') {
-                    return await compTools.setComponentProperties(args);
-                }
-                if (action === 'update') {
-                    return await compTools.updateComponent(args);
-                }
-                if (action === 'bind_event') {
-                    return await compTools.configureClickEvent(args);
+                if (action === 'list_types') {
+                    return await compTools.handleComponentQuery({ action: 'available_types', category: args?.category });
                 }
                 if (action === 'query_class_info') {
                     return await compTools.queryClassInfo(args);
@@ -1038,9 +1080,51 @@ export class IntentDispatcher {
                     return await compTools.handleRegeneratePolygon2D(args);
                 }
                 if (action === 'particle_control') {
-                    return await compTools.handleParticleControl(args);
+                    const particleNode = await this.resolveLiveNode(args, ['nodeUuid'], ['nodePath']);
+                    if (particleNode.error) return { success: false, error: particleNode.error };
+                    return await compTools.handleParticleControl({ ...args, nodeUuid: particleNode.uuid, nodePath: undefined });
                 }
-                return await compTools.updateComponent(args);
+
+                const nodeActions = ['add', 'remove', 'get', 'set_property', 'update', 'bind_event'];
+                if (!nodeActions.includes(action)) {
+                    return this.unknownAction('component_manage', action);
+                }
+
+                // These actions work on one node: accept nodeUuid or nodePath
+                const target = await this.resolveLiveNode(args, ['nodeUuid'], ['nodePath']);
+                if (target.error) return { success: false, error: target.error };
+                if (!target.uuid) return { success: false, error: `${action} requires nodeUuid or nodePath` };
+                const liveArgs = { ...args, nodeUuid: target.uuid };
+
+                if (action === 'add' || action === 'remove') {
+                    return await compTools.handleComponentManage({
+                        action,
+                        nodeUuid: target.uuid,
+                        componentType: args?.componentType,
+                        componentIndex: args?.componentIndex
+                    });
+                }
+                if (action === 'get') {
+                    return await compTools.handleComponentQuery({
+                        action: 'list',
+                        nodeUuid: target.uuid,
+                        componentType: args?.componentType,
+                        properties: typeof args?.property === 'string' && args.property ? [args.property] : undefined,
+                        includeProperties: args?.includeProperties
+                    });
+                }
+                if (action === 'set_property') {
+                    return await compTools.setComponentProperties(liveArgs);
+                }
+                if (action === 'update') {
+                    return await compTools.updateComponent(liveArgs);
+                }
+                // bind_event: the schema names are targetComponent / handler
+                return await compTools.configureClickEvent({
+                    ...liveArgs,
+                    componentName: args?.componentName || args?.targetComponent,
+                    handlerName: args?.handlerName || args?.handler
+                });
             }
 
             case 'prefab_manage': {
@@ -1051,11 +1135,12 @@ export class IntentDispatcher {
                     return await prefabTools.diff(args);
                 }
                 if (action === 'inspect_headless') {
-                    return await prefabTools.inspectHeadless(args);
+                    // "targetFile" is the documented name; the tool reads prefabPath
+                    return await prefabTools.inspectHeadless({ ...args, prefabPath: args?.prefabPath || args?.targetFile });
                 }
                 if (action === 'batch_edit_headless' || action === 'edit_headless') {
                     const files = args?.files || (args?.targetFile || args?.prefabPath ? [args.targetFile || args.prefabPath] : []);
-                    return await prefabTools.batchEditHeadless({ ...args, files });
+                    return await prefabTools.batchEditHeadless({ ...args, files, operations: args?.operations || args?.chain });
                 }
                 if (action === 'list' || action === 'info' || action === 'validate') {
                     return await prefabTools.handlePrefabBrowse(args);
@@ -1069,7 +1154,7 @@ export class IntentDispatcher {
                 if (action === 'enter' || action === 'exit' || action === 'save' || action === 'atomic_edit') {
                     return await prefabTools.handlePrefabEdit(args);
                 }
-                return await prefabTools.handlePrefabBrowse(args);
+                return this.unknownAction('prefab_manage', action);
             }
 
             case 'ui_builder': {
@@ -1082,19 +1167,18 @@ export class IntentDispatcher {
                 if (action?.startsWith('graph_')) {
                     const animgraphTools = this.tools['animgraph'];
                     if (!animgraphTools) throw new Error('Animgraph tools not initialized');
-                    const mappedAction = action.replace('graph_', '');
+                    // graph_batch_replace is called batch_replace_types by the animgraph tool
+                    const mappedAction = action === 'graph_batch_replace' ? 'batch_replace_types' : action.replace('graph_', '');
                     return await animgraphTools.execute('manage', { ...args, action: mappedAction, value: args.value ?? args.variableValue });
                 }
 
-                // Clip timeline or FBX slicing operations
-                const animationTools = this.tools['animation'];
-                if (animationTools) {
+                if (action?.startsWith('clip_') || action === 'slice_fbx') {
+                    const animationTools = this.tools['animation'];
+                    if (!animationTools) throw new Error('Animation tools not initialized');
                     return await animationTools.execute('animation_editor', args);
                 }
 
-                const animTools = this.tools['animgraph'];
-                if (!animTools) throw new Error('Animation tools not initialized');
-                return await animTools.execute('manage', args);
+                return this.unknownAction('anim_manage', action);
             }
 
             case 'asset_manage': {
@@ -1102,13 +1186,13 @@ export class IntentDispatcher {
                 if (!assetTools) throw new Error('Asset tools not initialized');
 
                 if (action === 'resolve') {
-                    return await assetTools.handleAssetQuery({ action: 'resolve', assetPath: args?.assetPath || args?.url });
+                    return await assetTools.handleAssetQuery({ ...args, action: 'resolve', assetPath: args?.assetPath || args?.url });
                 }
                 if (action === 'query') {
                     return await assetTools.handleAssetQuery(args);
                 }
                 if (action === 'create' || action === 'reimport') {
-                    return await assetTools.handleAssetOperations({ action, url: args?.url || args?.assetPath, ...args });
+                    return await assetTools.handleAssetOperations({ ...args, action, url: args?.url || args?.assetPath || args?.urlOrUUID });
                 }
                 if (action === 'delete' || action === 'import' || action === 'save_meta' || action === 'trace_references' || action === 'repair_broken_references') {
                     return await assetTools.handleAssetManage(args);
@@ -1122,7 +1206,7 @@ export class IntentDispatcher {
                 if (action === 'refresh' || action === 'check_ready') {
                     return await assetTools.handleAssetSystem(args);
                 }
-                return await assetTools.handleAssetQuery(args);
+                return this.unknownAction('asset_manage', action);
             }
 
             case 'knowledge_query': {
@@ -1158,27 +1242,15 @@ export class IntentDispatcher {
 
             case 'scene_view_control': {
                 const sceneView = this.tools['sceneView'];
-                const refImg = this.tools['referenceImage'];
+                if (!sceneView) throw new Error('Scene view tools not initialized');
 
                 if (action === 'reference_image') {
-                    if (refImg) return await refImg.handleReferenceImageControl(args);
+                    const refImg = this.tools['referenceImage'];
+                    if (!refImg) throw new Error('Reference image tools not initialized');
+                    return await refImg.handleReferenceImageControl(args);
                 }
-                if (action === 'screenshot' || action === 'capture_screenshot') {
-                    return await sceneView.handleScreenshot(args);
-                }
-                if (action === 'selection_query' || action === 'query_selection') {
-                    return await sceneView.handleSelectionQuery();
-                }
-                if (action === 'selection_set' || action === 'set_selection') {
-                    return await sceneView.handleSelectionSet(args);
-                }
-                if (action === 'grid_toggle') {
-                    return await sceneView.handleGridControl(args);
-                }
-                if (action === 'gizmo_mode') {
-                    return await sceneView.handleGizmoControl(args);
-                }
-                return await sceneView.handleCameraControl(args);
+                // One entry point knows every scene_view_control action (and rejects unknown ones)
+                return await sceneView.handleSceneViewControl(args);
             }
 
             case 'spine_manage': {
@@ -1188,34 +1260,52 @@ export class IntentDispatcher {
                 if (action === 'setup_rig' || !action) {
                     return await compTools.handleSpineSetup(args);
                 }
-                if (action === 'set_animation') {
+                if (action === 'query_animations') {
+                    return await compTools.handleSpineQuery(args);
+                }
+                if (action === 'set_animation' || action === 'set_skin') {
+                    const isAnimation = action === 'set_animation';
+                    const value = isAnimation
+                        ? (args?.animationName ?? args?.defaultAnimation)
+                        : (args?.skinName ?? args?.defaultSkin);
+                    if (typeof value !== 'string' || !value) {
+                        return {
+                            success: false,
+                            error: isAnimation ? 'set_animation requires defaultAnimation (the animation name)' : 'set_skin requires defaultSkin (the skin name)'
+                        };
+                    }
+                    if (!args?.nodeUuid) return { success: false, error: `${action} requires nodeUuid` };
                     return await compTools.setComponentProperties({
-                        nodeUuid: args?.nodeUuid,
+                        nodeUuid: args.nodeUuid,
                         componentType: 'sp.Skeleton',
-                        property: 'animation',
-                        value: args?.animationName
+                        property: isAnimation ? 'defaultAnimation' : 'defaultSkin',
+                        propertyType: 'string',
+                        value
                     });
                 }
-                if (action === 'set_skin') {
-                    return await compTools.setComponentProperties({
-                        nodeUuid: args?.nodeUuid,
-                        componentType: 'sp.Skeleton',
-                        property: 'defaultSkin',
-                        value: args?.skinName
-                    });
-                }
-                return await compTools.handleSpineSetup(args);
+                return this.unknownAction('spine_manage', action);
             }
 
             case 'debug_manage': {
                 const debugTools = this.tools['debug'];
                 if (!debugTools) throw new Error('Debug tools not initialized');
 
-                if (action === 'get_logs' || action === 'clear_logs') {
-                    return await debugTools.handleDebugConsole({ action: action === 'clear_logs' ? 'clear' : 'get_logs', ...args });
+                // The action is written last so a caller-supplied "action" can never override the mapped one
+                if (action === 'get_logs') {
+                    return await debugTools.handleDebugConsole({ ...args, action: 'get_logs' });
+                }
+                if (action === 'clear_logs') {
+                    return await debugTools.handleDebugConsole({ ...args, action: 'clear' });
                 }
                 if (action === 'read_log_file') {
-                    return await debugTools.handleDebugLogs(args);
+                    const filter = typeof args?.filter === 'string' ? args.filter.trim() : '';
+                    const isLevel = ['error', 'warn', 'warning', 'info', 'log', 'debug'].includes(filter.toLowerCase());
+                    return await debugTools.handleDebugLogs({
+                        action: 'read',
+                        lines: args?.lines ?? args?.limit,
+                        logLevel: isLevel ? filter : 'ALL',
+                        filterKeyword: isLevel ? undefined : (filter || undefined)
+                    });
                 }
                 if (action === 'system_info') {
                     return await debugTools.handleDebugSystem({ action: 'editor_info' });
@@ -1226,20 +1316,40 @@ export class IntentDispatcher {
                 if (action === 'profiler_snapshot') {
                     return await debugTools.getProfilerSnapshot(args);
                 }
-                return await debugTools.handleDebugConsole(args);
+                return this.unknownAction('debug_manage', action);
             }
 
             case 'preferences_manage': {
                 const prefTools = this.tools['preferences'];
                 if (!prefTools) throw new Error('Preferences tools not initialized');
-                return await prefTools.handlePreferencesManage(args);
+
+                const prefPath = args?.key ?? args?.path;
+                if (action === 'get' || action === 'get_config') {
+                    return await prefTools.handlePreferencesManage({ action: 'get_config', category: args?.category, path: prefPath, scope: args?.scope });
+                }
+                if (action === 'set' || action === 'set_config') {
+                    return await prefTools.handlePreferencesManage({ action: 'set_config', category: args?.category, path: prefPath, value: args?.value, scope: args?.scope });
+                }
+                if (action === 'reset' || action === 'reset_config') {
+                    return await prefTools.handlePreferencesManage({ action: 'reset_config', category: args?.category, scope: args?.scope });
+                }
+                if (action === 'open_panel') {
+                    return await prefTools.handlePreferencesManage({ action: 'open_panel', tab: args?.tab ?? args?.category });
+                }
+                if (action === 'list_categories') {
+                    return await prefTools.handlePreferencesQuery({ action: 'list_categories' });
+                }
+                if (action === 'backup') {
+                    return await prefTools.handlePreferencesBackup({ action: 'export', categories: args?.categories, scope: args?.scope });
+                }
+                return this.unknownAction('preferences_manage', action);
             }
 
             case 'broadcast_manage': {
                 const bcTools = this.tools['broadcast'];
                 if (!bcTools) throw new Error('Broadcast tools not initialized');
                 if (action === 'history' || action === 'get_log') {
-                    return await bcTools.execute('broadcast_log_management', { action: 'get_log', limit: args?.limit });
+                    return await bcTools.execute('broadcast_log_management', { action: 'get_log', limit: args?.limit, messageType: args?.channel });
                 }
                 if (action === 'clear' || action === 'clear_log') {
                     return await bcTools.execute('broadcast_log_management', { action: 'clear_log' });
@@ -1247,10 +1357,16 @@ export class IntentDispatcher {
                 if (action === 'subscribe' || action === 'start_listening') {
                     return await bcTools.execute('broadcast_listener_management', { action: 'start_listening', messageType: args?.channel });
                 }
+                if (action === 'unsubscribe' || action === 'stop_listening') {
+                    return await bcTools.execute('broadcast_listener_management', { action: 'stop_listening', messageType: args?.channel });
+                }
                 if (action === 'listeners' || action === 'get_active_listeners') {
                     return await bcTools.execute('broadcast_listener_management', { action: 'get_active_listeners' });
                 }
-                return await bcTools.execute('broadcast_log_management', { action: 'get_log' });
+                if (action === 'emit') {
+                    return await bcTools.emitBroadcast(args?.channel, args?.data);
+                }
+                return this.unknownAction('broadcast_manage', action);
             }
 
             case 'nexus_manage':

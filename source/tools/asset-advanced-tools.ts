@@ -426,35 +426,85 @@ export class AssetAdvancedTools implements ToolExecutor {
         }
     }
 
+    /**
+     * Asset types whose serialized data the editor can edit through its scene-side edit cache.
+     * Each entry is [query message, change message, apply message].
+     */
+    private static readonly SERIALIZED_DATA_APIS: Record<string, [string, string, string]> = {
+        'cc.PhysicsMaterial': ['query-physics-material', 'change-physics-material', 'apply-physics-material'],
+        'cc.RenderPipeline': ['query-render-pipeline', 'change-render-pipeline', 'apply-render-pipeline']
+    };
+
+    private async resolveSerializedDataTarget(target: string): Promise<{ uuid: string; type: string; apis: [string, string, string] } | { error: string }> {
+        if (!target) return { error: 'target (asset URL or UUID) is required' };
+        const info: any = await Editor.Message.request('asset-db', 'query-asset-info', target);
+        if (!info) return { error: `Asset not found: ${target}` };
+        const apis = AssetAdvancedTools.SERIALIZED_DATA_APIS[info.type];
+        if (!apis) {
+            return {
+                error: `Serialized-data editing supports ${Object.keys(AssetAdvancedTools.SERIALIZED_DATA_APIS).join(' and ')} only; "${target}" is a ${info.type}. Use query_material / save_material for materials.`
+            };
+        }
+        return { uuid: info.uuid, type: info.type, apis };
+    }
+
     public async querySerializedData(target: string): Promise<ToolResponse> {
         try {
-            let uuid = target;
-            let type = '';
-            const info: any = await Editor.Message.request('asset-db', 'query-asset-info', target);
-            if (info) {
-                uuid = info.uuid;
-                type = info.type;
-            }
-            const queryApi = type === 'cc.RenderPipeline' ? 'query-render-pipeline' : 'query-physics-material';
-            const dump: any = await Editor.Message.request('scene', queryApi, uuid);
-            return { success: true, data: { uuid, type, dump } };
+            const resolved = await this.resolveSerializedDataTarget(target);
+            if ('error' in resolved) return { success: false, error: resolved.error };
+            const dump: any = await Editor.Message.request('scene', resolved.apis[0], resolved.uuid);
+            if (!dump) return { success: false, error: `The editor returned no data for ${target}` };
+            return { success: true, data: { uuid: resolved.uuid, type: resolved.type, dump } };
         } catch (error: any) {
             return { success: false, error: error.message || String(error) };
         }
     }
 
+    /**
+     * The editor keeps ONE edit cache per asset kind, filled by the last query. So the asset is queried
+     * first (the cache then belongs to this asset), the patch is merged into that dump and sent with the
+     * "change" message, and only then is "apply" called. Applying without the first two steps would write
+     * whatever asset was queried last into this one.
+     */
     public async saveSerializedData(target: string, patch: any): Promise<ToolResponse> {
         try {
-            let uuid = target;
-            let type = '';
-            const info: any = await Editor.Message.request('asset-db', 'query-asset-info', target);
-            if (info) {
-                uuid = info.uuid;
-                type = info.type;
+            if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).length === 0) {
+                return { success: false, error: 'save_serialized_data requires a non-empty "patch" object, e.g. { "friction": 0.4 }' };
             }
-            const applyApi = type === 'cc.RenderPipeline' ? 'apply-render-pipeline' : 'apply-physics-material';
-            const result: any = await Editor.Message.request('scene', applyApi, uuid, patch);
-            return { success: true, data: result, message: `Serialized data ${type} saved successfully` };
+            const resolved = await this.resolveSerializedDataTarget(target);
+            if ('error' in resolved) return { success: false, error: resolved.error };
+            const [queryApi, changeApi, applyApi] = resolved.apis;
+
+            const dump: any = await Editor.Message.request('scene', queryApi, resolved.uuid);
+            if (!dump) return { success: false, error: `The editor returned no data for ${target}` };
+
+            const fields = dump.value && typeof dump.value === 'object' ? dump.value : dump;
+            const applied: string[] = [];
+            const unknown: string[] = [];
+            for (const [key, raw] of Object.entries(patch)) {
+                const slot = fields[key];
+                if (!slot || typeof slot !== 'object' || !('value' in slot)) {
+                    unknown.push(key);
+                    continue;
+                }
+                const next: any = raw && typeof raw === 'object' && 'value' in (raw as any) ? (raw as any).value : raw;
+                if (next && typeof next === 'object' && !Array.isArray(next) && slot.value && typeof slot.value === 'object') {
+                    Object.assign(slot.value, next);
+                } else {
+                    slot.value = next;
+                }
+                applied.push(key);
+            }
+            if (unknown.length > 0) {
+                return {
+                    success: false,
+                    error: `Unknown propert${unknown.length > 1 ? 'ies' : 'y'} for ${resolved.type}: ${unknown.join(', ')}. Valid: ${Object.keys(fields).join(', ')}. Nothing was saved.`
+                };
+            }
+
+            await Editor.Message.request('scene', changeApi, dump);
+            await Editor.Message.request('scene', applyApi, resolved.uuid);
+            return { success: true, data: { uuid: resolved.uuid, type: resolved.type, applied }, message: `Saved ${applied.join(', ')} on ${resolved.type}` };
         } catch (error: any) {
             return { success: false, error: error.message || String(error) };
         }
@@ -469,7 +519,11 @@ export class AssetAdvancedTools implements ToolExecutor {
             // case 'validate_refs': // COMMENTED OUT - Requires complex project analysis
             //     return await this.validateAssetReferences(args.folder);
             case 'dependencies':
-                return await this.getAssetDependencies(args.url, args.deep);
+                return await this.getAssetDependencies(args.urlOrUUID || args.url || args.uuid || args.assetPath || args.target, args.deep);
+            case 'uuid_to_url':
+                return await this.queryAssetUrl(args.uuid || args.urlOrUUID || args.target);
+            case 'url_to_uuid':
+                return await this.queryAssetUuid(args.url || args.urlOrUUID || args.assetPath || args.target);
             // case 'unused': // COMMENTED OUT - Requires complex project analysis
             //     return await this.getUnusedAssets(args.folder, args.includeSubfolders);
             case 'manifest':
@@ -512,6 +566,8 @@ export class AssetAdvancedTools implements ToolExecutor {
         const { action } = args;
         
         switch (action) {
+            case 'query':
+                return await this.queryAssets(args);
             case 'get_info':
                 return await this.getAssetInfo(args.assetPath);
             case 'get_assets':
@@ -560,6 +616,12 @@ export class AssetAdvancedTools implements ToolExecutor {
     private async saveAssetMeta(urlOrUUID: string, content: string): Promise<ToolResponse> {
         try {
             const result = await Editor.Message.request('asset-db', 'save-asset-meta', urlOrUUID, content);
+            if (!result) {
+                return {
+                    success: false,
+                    error: `Asset meta was not saved: "${urlOrUUID}" is unknown to the asset database, or the content is not valid meta JSON`
+                };
+            }
             return {
                 success: true,
                 message: `✅ Asset meta saved successfully`,
@@ -634,16 +696,22 @@ export class AssetAdvancedTools implements ToolExecutor {
 
         for (const asset of assets) {
             try {
-                const result = await (Editor.Message.request as any)('asset-db', 'create-asset', asset.targetUrl, {
-                    source: asset.sourcePath,
-                    rename: !(overwrite || false)
+                if (!asset?.sourcePath || !fs.existsSync(asset.sourcePath)) {
+                    throw new Error(`Source file not found: ${asset?.sourcePath}`);
+                }
+                const result = await (Editor.Message.request as any)('asset-db', 'import-asset', asset.sourcePath, asset.targetUrl, {
+                    overwrite: overwrite === true,
+                    rename: overwrite !== true
                 });
-                
+                if (!result) {
+                    throw new Error('The asset database did not import the file');
+                }
+
                 results.push({
                     sourcePath: asset.sourcePath,
                     targetUrl: asset.targetUrl,
                     success: true,
-                    result
+                    result: { url: result.url, uuid: result.uuid }
                 });
                 successCount++;
             } catch (error) {
@@ -682,11 +750,17 @@ export class AssetAdvancedTools implements ToolExecutor {
 
         for (const url of urls) {
             try {
+                const existing = await Editor.Message.request('asset-db', 'query-asset-info', url);
+                if (!existing) {
+                    throw new Error('Asset not found');
+                }
                 const result = await Editor.Message.request('asset-db', 'delete-asset', url);
+                if (!result) {
+                    throw new Error('The asset database did not delete the asset (it may be locked or read-only)');
+                }
                 results.push({
                     url,
-                    success: true,
-                    result
+                    success: true
                 });
                 successCount++;
             } catch (error) {
@@ -721,17 +795,67 @@ export class AssetAdvancedTools implements ToolExecutor {
     }
     */
 
+    /**
+     * Generic asset listing for `asset_manage(action="query")`: glob `pattern` and/or `ccType` under `folder`.
+     * The answer is capped by `limit` (default 200) so a whole-project query cannot return megabytes.
+     */
+    private async queryAssets(args: any): Promise<ToolResponse> {
+        try {
+            const folder = String(args?.folder || 'db://assets').replace(/[/]+$/, '');
+            const pattern = typeof args?.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : `${folder}/**/*`;
+            const options: any = { pattern };
+            if (typeof args?.ccType === 'string' && args.ccType.trim()) options.ccType = args.ccType.trim();
+
+            const found: any[] = (await Editor.Message.request('asset-db', 'query-assets', options)) || [];
+            const assets = found
+                .filter((a: any) => a && a.uuid && !a.isDirectory)
+                .map((a: any) => ({ name: a.name, url: a.url, uuid: a.uuid, type: a.type }));
+
+            const rawLimit = Number(args?.limit);
+            const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 200;
+            return {
+                success: true,
+                message: `✅ Found ${assets.length} asset(s)${assets.length > limit ? `, returning the first ${limit}` : ''}`,
+                data: {
+                    pattern,
+                    ccType: options.ccType || null,
+                    total: assets.length,
+                    returned: Math.min(assets.length, limit),
+                    truncated: assets.length > limit,
+                    assets: assets.slice(0, limit)
+                }
+            };
+        } catch (error: any) {
+            return { success: false, error: `Failed to query assets: ${error?.message || error}` };
+        }
+    }
+
     private async getAssetDependencies(url: string, deep: boolean = true): Promise<ToolResponse> {
         try {
-            const dependencies = await (Editor.Message.request as any)('asset-db', 'query-asset-dependencies', url, deep);
+            if (!url) {
+                return { success: false, error: 'dependencies requires "urlOrUUID" (asset db:// URL or UUID)' };
+            }
+            const info: any = await Editor.Message.request('asset-db', 'query-asset-info', url);
+            if (!info) {
+                return { success: false, error: `Asset not found: ${url}` };
+            }
+            // 2nd argument is the dependency kind: "asset" | "script" | "all" (a boolean silently returns nothing)
+            const uuids: string[] = (await (Editor.Message.request as any)('asset-db', 'query-asset-dependencies', info.uuid, 'all')) || [];
+            const dependencies = await Promise.all(
+                [...new Set(uuids)].map(async (uuid) => {
+                    const dep: any = await Editor.Message.request('asset-db', 'query-asset-info', uuid).catch(() => null);
+                    return { uuid, url: dep?.url || null, type: dep?.type || null };
+                })
+            );
             return {
                 success: true,
                 message: `✅ Asset dependencies retrieved`,
                 data: {
-                    url,
+                    url: info.url,
+                    uuid: info.uuid,
                     deep,
                     dependencies,
-                    count: Array.isArray(dependencies) ? dependencies.length : 0
+                    count: dependencies.length
                 }
             };
         } catch (error) {
@@ -1328,7 +1452,7 @@ export class AssetAdvancedTools implements ToolExecutor {
             const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
             if (uuidRegex.test(rawTarget)) {
                 targetUuid = rawTarget.toLowerCase();
-            } else if (rawTarget.length === 22 || rawTarget.length === 23) {
+            } else if (/^[0-9A-Za-z+/]{22,23}$/.test(rawTarget)) {
                 targetUuid = decompressUuid(rawTarget).toLowerCase();
             } else {
                 const cleanRel = rawTarget.replace(/^db:\/\//, '');
@@ -1473,7 +1597,15 @@ export class AssetAdvancedTools implements ToolExecutor {
     }
 
     /**
-     * Batch replace broken or obsolete UUIDs and compressed CIDs across assets
+     * Batch replace broken or obsolete UUIDs and compressed CIDs across assets.
+     *
+     * Safety rules:
+     *  - every key and value must look like an asset id (36-char UUID, `UUID@subId` for a sub-asset, or a
+     *    22/23-char compressed id); anything else is rejected, so a short or empty key can never match plain text;
+     *  - ids are matched as whole tokens, never as substrings;
+     *  - all pairs are applied in one pass over the original text, so `{A: B, B: A}` swaps and `{A: B, B: C}`
+     *    does not turn A into C;
+     *  - only files inside `<project>/assets` or `<project>/extensions/<name>/assets` are touched.
      */
     public async repairBrokenReferences(args: {
         targetPath?: string;
@@ -1482,145 +1614,208 @@ export class AssetAdvancedTools implements ToolExecutor {
     }): Promise<ToolResponse> {
         try {
             const rawMap = args?.replacementMap;
-            if (!rawMap || typeof rawMap !== 'object' || Object.keys(rawMap).length === 0) {
+            if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap) || Object.keys(rawMap).length === 0) {
                 return {
                     success: false,
                     error: 'repair_broken_references requires a non-empty "replacementMap" object mapping broken UUIDs/CIDs to replacement UUIDs/CIDs.'
                 };
             }
 
-            const projectRoot = this.getProjectRoot();
-            const target = args?.targetPath || 'db://assets';
-            const resolvedPath = target.startsWith('db://')
-                ? path.join(projectRoot, target.replace(/^db:\/\//, ''))
-                : (path.isAbsolute(target) ? target : path.join(projectRoot, target));
+            const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            const SUB_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(@[0-9A-Za-z]+)+$/i;
+            const CID_RE = /^[0-9A-Za-z+/]{22,23}$/;
+            const kindOf = (id: string): 'uuid' | 'sub' | 'cid' | null =>
+                UUID_RE.test(id) ? 'uuid' : SUB_RE.test(id) ? 'sub' : CID_RE.test(id) ? 'cid' : null;
+            // The UUID part is case-insensitive; sub-asset ids and compressed ids are case-sensitive
+            const normalize = (id: string): string => {
+                const kind = kindOf(id);
+                if (kind === 'uuid') return id.toLowerCase();
+                if (kind === 'sub') return id.slice(0, 36).toLowerCase() + id.slice(36);
+                return id;
+            };
 
+            // normalized token -> replacement
+            const replacements = new Map<string, string>();
+            const invalid: string[] = [];
+            const conflicts: string[] = [];
+            const addPair = (search: string, replace: string) => {
+                const key = normalize(search);
+                const existing = replacements.get(key);
+                if (existing !== undefined && existing !== replace) {
+                    conflicts.push(search);
+                    return;
+                }
+                replacements.set(key, replace);
+            };
+
+            for (const [rawSrc, rawTgt] of Object.entries(rawMap)) {
+                const src = typeof rawSrc === 'string' ? rawSrc.trim() : '';
+                const tgt = typeof rawTgt === 'string' ? rawTgt.trim() : '';
+                const srcKind = kindOf(src);
+                const tgtKind = kindOf(tgt);
+                // A compressed id can only be replaced by a compressed id, and a UUID form by a UUID form
+                if (!srcKind || !tgtKind || (srcKind === 'cid') !== (tgtKind === 'cid')) {
+                    invalid.push(`${JSON.stringify(rawSrc)} -> ${JSON.stringify(rawTgt)}`);
+                    continue;
+                }
+                if (normalize(src) === normalize(tgt)) continue;
+
+                addPair(src, srcKind === 'cid' ? tgt : normalize(tgt));
+
+                // Also cover the other spelling of the same id (UUID <-> compressed id)
+                if (srcKind === 'uuid' && tgtKind === 'uuid') {
+                    const srcCid = compressUuid(src);
+                    const tgtCid = compressUuid(tgt);
+                    if (srcCid && tgtCid && kindOf(srcCid) === 'cid') addPair(srcCid, tgtCid);
+                } else if (srcKind === 'cid' && tgtKind === 'cid') {
+                    const srcUuid = decompressUuid(src);
+                    const tgtUuid = decompressUuid(tgt);
+                    if (srcUuid && tgtUuid && kindOf(srcUuid) === 'uuid' && kindOf(tgtUuid) === 'uuid') {
+                        addPair(srcUuid, tgtUuid.toLowerCase());
+                    }
+                }
+            }
+
+            if (invalid.length > 0) {
+                return {
+                    success: false,
+                    error:
+                        'replacementMap keys and values must be asset ids of the same form (36-character UUID, UUID@subId, or 22/23-character compressed id). ' +
+                        `Rejected: ${invalid.slice(0, 5).join('; ')}${invalid.length > 5 ? ` (+${invalid.length - 5} more)` : ''}. Nothing was changed.`
+                };
+            }
+            if (conflicts.length > 0) {
+                return {
+                    success: false,
+                    error: `replacementMap maps the same id to two different targets: ${[...new Set(conflicts)].join(', ')}. Nothing was changed.`
+                };
+            }
+            if (replacements.size === 0) {
+                return { success: false, error: 'replacementMap contains no effective replacement (every id maps to itself).' };
+            }
+
+            // ── Scope: only real asset folders of this project
+            const projectRoot = path.resolve(this.getProjectRoot());
+            const target = (args?.targetPath || 'db://assets').trim();
+            const resolvedPath = path.resolve(
+                target.startsWith('db://')
+                    ? path.join(projectRoot, target.replace(/^db:\/\//, ''))
+                    : (path.isAbsolute(target) ? target : path.join(projectRoot, target))
+            );
+            const relToProject = path.relative(projectRoot, resolvedPath).split(path.sep).join('/');
+            const insideAssets =
+                relToProject === 'assets' ||
+                relToProject.startsWith('assets/') ||
+                /^extensions\/[^/]+\/assets(\/|$)/.test(relToProject);
+            if (!insideAssets || relToProject.split('/').includes('..')) {
+                return {
+                    success: false,
+                    error: `targetPath must be inside db://assets or an extension's assets folder (got "${target}"). Nothing was changed.`
+                };
+            }
             if (!fs.existsSync(resolvedPath)) {
                 return { success: false, error: `Target path not found: ${target}` };
             }
 
-            // Build bidirectional pairs (both standard UUID and compressed CID)
-            const replacePairs: Array<{ search: string; replace: string; regex: RegExp }> = [];
-            for (const [src, tgt] of Object.entries(rawMap)) {
-                if (!src || !tgt) continue;
-                const cleanSrc = src.trim();
-                const cleanTgt = tgt.trim();
-
-                // 1. Direct match (case-insensitive for UUID)
-                replacePairs.push({
-                    search: cleanSrc,
-                    replace: cleanTgt,
-                    regex: new RegExp(cleanSrc.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&'), 'gi')
-                });
-
-                // 2. Expand UUID <-> CID if 36-char UUID or 22/23-char CID
-                if (cleanSrc.length === 36 && cleanTgt.length === 36) {
-                    const srcCid = compressUuid(cleanSrc);
-                    const tgtCid = compressUuid(cleanTgt);
-                    if (srcCid && tgtCid) {
-                        replacePairs.push({
-                            search: srcCid,
-                            replace: tgtCid,
-                            regex: new RegExp(srcCid.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&'), 'g')
-                        });
-                    }
-                } else if ((cleanSrc.length === 22 || cleanSrc.length === 23) && (cleanTgt.length === 22 || cleanTgt.length === 23)) {
-                    const srcUuid = decompressUuid(cleanSrc).toLowerCase();
-                    const tgtUuid = decompressUuid(cleanTgt).toLowerCase();
-                    if (srcUuid && tgtUuid) {
-                        replacePairs.push({
-                            search: srcUuid,
-                            replace: tgtUuid,
-                            regex: new RegExp(srcUuid.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&'), 'gi')
-                        });
-                    }
-                }
-            }
-
-            const scannableExtensions = new Set(['.prefab', '.scene', '.pts', '.json', '.anim']);
+            const scannableExtensions = new Set(['.prefab', '.scene', '.pts', '.json', '.anim', '.mtl', '.pmtl', '.animgraph', '.animask']);
+            const skippedDirs = new Set(['node_modules', 'library', 'temp', 'build', 'dist', '.git']);
             const filesToScan: string[] = [];
 
             const stat = fs.statSync(resolvedPath);
             if (stat.isFile()) {
-                const ext = path.extname(resolvedPath).toLowerCase();
-                if (scannableExtensions.has(ext)) {
+                if (scannableExtensions.has(path.extname(resolvedPath).toLowerCase())) {
                     filesToScan.push(resolvedPath);
                 }
             } else if (stat.isDirectory()) {
                 const scanDir = (dir: string) => {
-                    const entries = fs.readdirSync(dir, { withFileTypes: true });
-                    for (const entry of entries) {
+                    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                        if (entry.name.startsWith('.') || skippedDirs.has(entry.name)) continue;
                         const full = path.join(dir, entry.name);
                         if (entry.isDirectory()) {
                             scanDir(full);
-                        } else if (entry.isFile()) {
-                            const ext = path.extname(entry.name).toLowerCase();
-                            if (scannableExtensions.has(ext)) {
-                                filesToScan.push(full);
-                            }
+                        } else if (entry.isFile() && scannableExtensions.has(path.extname(entry.name).toLowerCase())) {
+                            filesToScan.push(full);
                         }
                     }
                 };
                 scanDir(resolvedPath);
             }
 
-            const dryRun = args?.dryRun === true;
+            // One pass: find every id-shaped token and look it up. Ids are whole tokens (not part of a longer word).
+            // A UUID may carry sub-asset suffixes ("uuid@f9941"): an exact "uuid@sub" entry wins, otherwise the
+            // UUID part is replaced and the suffix is kept.
+            const TOKEN_RE = /(?<![0-9A-Za-z+/@-])(?:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})((?:@[0-9A-Za-z]+)*)|[0-9A-Za-z+/]{22,23})(?![0-9A-Za-z+/@-])/g;
+
+            const dryRunArg: any = args?.dryRun;
+            const dryRun = dryRunArg === true || dryRunArg === 'true' || dryRunArg === 1;
             const modifiedFiles: Array<{
                 file: string;
                 relPath: string;
                 replacementsCount: number;
                 details: Array<{ search: string; replace: string; count: number }>;
             }> = [];
+            const failedFiles: Array<{ relPath: string; error: string }> = [];
 
             for (const filePath of filesToScan) {
+                const relPath = 'db://' + path.relative(projectRoot, filePath).split(path.sep).join('/');
                 try {
-                    let content = fs.readFileSync(filePath, 'utf8');
-                    let modified = false;
-                    const fileReplacements: Array<{ search: string; replace: string; count: number }> = [];
-                    let totalInFile = 0;
-
-                    for (const pair of replacePairs) {
-                        const matches = content.match(pair.regex);
-                        if (matches && matches.length > 0) {
-                            content = content.replace(pair.regex, pair.replace);
-                            modified = true;
-                            totalInFile += matches.length;
-                            fileReplacements.push({
-                                search: pair.search,
-                                replace: pair.replace,
-                                count: matches.length
-                            });
-                        }
-                    }
-
-                    if (modified) {
-                        const relPath = 'db://' + path.relative(projectRoot, filePath).replace(/\\/g, '/');
-                        if (!dryRun) {
-                            fs.writeFileSync(filePath, content, 'utf8');
-                            if (typeof Editor !== 'undefined' && Editor?.Message?.send) {
-                                Editor.Message.send('asset-db', 'refresh-asset', relPath);
+                    const original = fs.readFileSync(filePath, 'utf8');
+                    const counts = new Map<string, number>();
+                    const hit = (key: string) => counts.set(key, (counts.get(key) || 0) + 1);
+                    const content = original.replace(TOKEN_RE, (token: string, uuidPart?: string, suffix?: string) => {
+                        if (uuidPart) {
+                            const base = uuidPart.toLowerCase();
+                            const full = base + (suffix || '');
+                            if (suffix && replacements.has(full)) {
+                                hit(full);
+                                return replacements.get(full)!;
                             }
+                            if (replacements.has(base)) {
+                                hit(base);
+                                return replacements.get(base)! + (suffix || '');
+                            }
+                            return token;
                         }
-                        modifiedFiles.push({
-                            file: path.basename(filePath),
-                            relPath,
-                            replacementsCount: totalInFile,
-                            details: fileReplacements
-                        });
+                        const replacement = replacements.get(token);
+                        if (replacement === undefined) return token;
+                        hit(token);
+                        return replacement;
+                    });
+                    if (counts.size === 0) continue;
+
+                    if (!dryRun) {
+                        // Write beside the file first so a failed write cannot leave a half-written asset
+                        const tmpPath = `${filePath}.pts-mcp-tmp`;
+                        fs.writeFileSync(tmpPath, content, 'utf8');
+                        fs.renameSync(tmpPath, filePath);
+                        if (typeof Editor !== 'undefined' && Editor?.Message?.request) {
+                            const url = await Editor.Message.request('asset-db', 'query-url', filePath).catch(() => null);
+                            if (url && Editor.Message.send) Editor.Message.send('asset-db', 'refresh-asset', url);
+                        }
                     }
-                } catch (e) {
-                    // Ignore unreadable or locked files
+                    const details = [...counts.entries()].map(([search, count]) => ({ search, replace: replacements.get(search)!, count }));
+                    modifiedFiles.push({
+                        file: path.basename(filePath),
+                        relPath,
+                        replacementsCount: details.reduce((sum, d) => sum + d.count, 0),
+                        details
+                    });
+                } catch (e: any) {
+                    failedFiles.push({ relPath, error: e?.message || String(e) });
                 }
             }
 
+            const ok = failedFiles.length === 0;
             return {
-                success: true,
-                message: `${dryRun ? '[DryRun] Simulated' : 'Successfully repaired'} references in ${modifiedFiles.length} file(s) (${filesToScan.length} scanned)`,
+                success: ok,
+                ...(ok ? {} : { error: `${failedFiles.length} file(s) could not be read or written; see data.failedFiles.` }),
+                message: `${dryRun ? '[DryRun] Would repair' : 'Repaired'} references in ${modifiedFiles.length} file(s) (${filesToScan.length} scanned)`,
                 data: {
                     dryRun,
                     totalFilesScanned: filesToScan.length,
                     filesModifiedCount: modifiedFiles.length,
-                    modifiedFiles
+                    modifiedFiles,
+                    failedFiles
                 }
             };
         } catch (error: any) {

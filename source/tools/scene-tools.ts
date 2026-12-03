@@ -280,17 +280,48 @@ export class SceneTools implements ToolExecutor {
         }
     }
 
-    private async openScene(scenePath: string): Promise<ToolResponse> {
+    /**
+     * Leaving a scene with unsaved changes makes the editor show its modal "save?" dialog, which blocks the call
+     * until a person answers. So the scene is saved first when the caller asked for it, and refused otherwise.
+     */
+    private async guardUnsavedChanges(saveChanges: any, what: string): Promise<ToolResponse | null> {
+        const dirty = await Editor.Message.request('scene', 'query-dirty').catch(() => false);
+        if (!dirty) return null;
+        if (saveChanges === true) {
+            const saved = await this.saveScene();
+            return saved.success ? null : { success: false, error: `Could not save the open scene before ${what}: ${saved.error}` };
+        }
+        return {
+            success: false,
+            error: `The open scene has unsaved changes, so ${what} would open the editor's save dialog and block. `
+                + 'Save it first (scene_manage save), or pass saveChanges: true.'
+        };
+    }
+
+    private async openScene(scenePath: string, saveChanges?: any): Promise<ToolResponse> {
         try {
+            if (typeof scenePath !== 'string' || !scenePath) {
+                return { success: false, error: 'scenePath is required (e.g. "db://assets/scenes/Game.scene")' };
+            }
             // Get scene UUID first
             const uuid: string | null = await Editor.Message.request('asset-db', 'query-uuid', scenePath);
             if (!uuid) {
-                return { success: false, error: 'Scene not found' };
+                return { success: false, error: `Scene not found: ${scenePath}` };
             }
+            const current: any = await Editor.Message.request('scene', 'query-current-scene').catch(() => null);
+            if (current === uuid) {
+                return { success: true, message: `Scene is already open: ${scenePath}`, data: { uuid, alreadyOpen: true } };
+            }
+            const blocked = await this.guardUnsavedChanges(saveChanges, 'opening another scene');
+            if (blocked) return blocked;
 
             // Open scene using correct scene API (requires UUID)
             await Editor.Message.request('scene', 'open-scene', uuid);
-            return { success: true, message: `Scene opened: ${scenePath}` };
+            const opened: any = await Editor.Message.request('scene', 'query-current-scene').catch(() => null);
+            if (opened !== uuid) {
+                return { success: false, error: `The editor did not open ${scenePath} (it still shows ${opened || 'no scene'})` };
+            }
+            return { success: true, message: `Scene opened: ${scenePath}`, data: { uuid } };
         } catch (err: any) {
             return { success: false, error: err.message };
         }
@@ -299,6 +330,11 @@ export class SceneTools implements ToolExecutor {
     private async saveScene(): Promise<ToolResponse> {
         try {
             await Editor.Message.request('scene', 'save-scene');
+            // A cancelled dialog (untitled scene) or a failed write leaves the scene dirty without an error
+            const stillDirty = await Editor.Message.request('scene', 'query-dirty').catch(() => false);
+            if (stillDirty) {
+                return { success: false, error: 'The scene still has unsaved changes: the save was cancelled or failed.' };
+            }
             return { success: true, message: 'Scene saved successfully' };
         } catch (err: any) {
             return { success: false, error: err.message };
@@ -498,12 +534,13 @@ export class SceneTools implements ToolExecutor {
         }
     }
 
-    private async getSceneHierarchy(includeComponents: boolean = false): Promise<ToolResponse> {
+    private async getSceneHierarchy(includeComponents: boolean = false, maxDepth?: number): Promise<ToolResponse> {
         try {
             // Try using Editor API to query scene node tree first
             const tree: any = await Editor.Message.request('scene', 'query-node-tree');
             if (tree) {
-                const hierarchy = this.buildHierarchy(tree, includeComponents);
+                const depthLimit = Number.isFinite(Number(maxDepth)) && Number(maxDepth) > 0 ? Number(maxDepth) : Infinity;
+                const hierarchy = this.buildHierarchy(tree, includeComponents, depthLimit);
                 return {
                     success: true,
                     data: hierarchy
@@ -527,7 +564,7 @@ export class SceneTools implements ToolExecutor {
         }
     }
 
-    private buildHierarchy(node: any, includeComponents: boolean): any {
+    private buildHierarchy(node: any, includeComponents: boolean, maxDepth: number = Infinity, depth: number = 0): any {
         const nodeInfo: any = {
             uuid: node.uuid,
             name: node.name,
@@ -536,31 +573,63 @@ export class SceneTools implements ToolExecutor {
             children: []
         };
 
-        if (includeComponents && node.__comps__) {
-            nodeInfo.components = node.__comps__.map((comp: any) => ({
-                type: comp.__type__ || 'Unknown',
-                enabled: comp.enabled !== undefined ? comp.enabled : true
+        if (includeComponents) {
+            const comps: any[] = Array.isArray(node.components) ? node.components : (Array.isArray(node.__comps__) ? node.__comps__ : []);
+            nodeInfo.components = comps.map((comp: any) => ({
+                type: comp.type || comp.__type__ || 'Unknown',
+                uuid: typeof comp.value === 'string' ? comp.value : (comp.value?.uuid?.value || null)
             }));
         }
 
-        if (node.children) {
-            nodeInfo.children = node.children.map((child: any) => 
-                this.buildHierarchy(child, includeComponents)
+        const children: any[] = node.children || [];
+        if (depth >= maxDepth) {
+            // Depth limit reached: say how much was left out instead of silently dropping it
+            delete nodeInfo.children;
+            if (children.length > 0) nodeInfo.childCount = children.length;
+        } else {
+            nodeInfo.children = children.map((child: any) =>
+                this.buildHierarchy(child, includeComponents, maxDepth, depth + 1)
             );
         }
 
         return nodeInfo;
     }
 
-    private async saveSceneAs(path: string): Promise<ToolResponse> {
+    /** Node / component counts of the open scene (scene_manage action "stats"). */
+    private async getSceneStats(): Promise<ToolResponse> {
         try {
-            // save-as-scene API does not accept path param, will prompt user with a dialog
-            await (Editor.Message.request as any)('scene', 'save-as-scene');
+            const tree: any = await Editor.Message.request('scene', 'query-node-tree');
+            if (!tree) return { success: false, error: 'No scene is open' };
+
+            let nodeCount = 0;
+            let activeNodeCount = 0;
+            let deepest = 0;
+            const componentCounts: Record<string, number> = {};
+            const walk = (node: any, depth: number, isRoot: boolean) => {
+                if (!isRoot) {
+                    nodeCount++;
+                    if (node.active !== false) activeNodeCount++;
+                    deepest = Math.max(deepest, depth);
+                    for (const comp of node.components || []) {
+                        const type = comp.type || 'Unknown';
+                        componentCounts[type] = (componentCounts[type] || 0) + 1;
+                    }
+                }
+                for (const child of node.children || []) walk(child, depth + 1, false);
+            };
+            walk(tree, 0, true);
+
+            const dirty = await Editor.Message.request('scene', 'query-dirty').catch(() => null);
             return {
                 success: true,
                 data: {
-                    path: path,
-                    message: `Scene save-as dialog opened`
+                    scene: { name: tree.name, uuid: tree.uuid },
+                    nodeCount,
+                    activeNodeCount,
+                    maxDepth: deepest,
+                    componentCount: Object.values(componentCounts).reduce((a, b) => a + b, 0),
+                    componentCounts,
+                    hasUnsavedChanges: dirty
                 }
             };
         } catch (err: any) {
@@ -568,9 +637,57 @@ export class SceneTools implements ToolExecutor {
         }
     }
 
-    private async closeScene(): Promise<ToolResponse> {
+    /**
+     * Write the scene (or prefab) being edited, with its unsaved changes, to a new asset.
+     * The editor's own "save as" is a file dialog; this does the same without one.
+     * The editor keeps the original open: the new asset is a copy.
+     */
+    private async saveSceneAs(targetUrl: string, overwrite?: any): Promise<ToolResponse> {
         try {
-            await Editor.Message.request('scene', 'close-scene');
+            if (typeof targetUrl !== 'string' || !targetUrl.startsWith('db://')) {
+                return { success: false, error: 'path is required: the db:// URL of the new asset (e.g. "db://assets/scenes/Copy.scene")' };
+            }
+            const currentUuid: any = await Editor.Message.request('scene', 'query-current-scene').catch(() => null);
+            const currentInfo: any = currentUuid
+                ? await Editor.Message.request('asset-db', 'query-asset-info', currentUuid).catch(() => null)
+                : null;
+            const extension = currentInfo?.type === 'cc.Prefab' ? '.prefab' : '.scene';
+            const url = targetUrl.toLowerCase().endsWith(extension) ? targetUrl : `${targetUrl}${extension}`;
+            if (currentInfo?.url === url) {
+                return { success: false, error: `${url} is the asset that is open; use scene_manage save` };
+            }
+
+            const existing: any = await Editor.Message.request('asset-db', 'query-asset-info', url).catch(() => null);
+            if (existing && overwrite !== true) {
+                return { success: false, error: `${url} already exists. Pass overwrite: true to replace it.` };
+            }
+
+            const json: any = await Editor.Message.request('scene', 'query-scene-json');
+            if (typeof json !== 'string' || !json) {
+                return { success: false, error: 'The editor returned no scene data (is a scene open?)' };
+            }
+            const created: any = await Editor.Message.request('asset-db', 'create-asset', url, json, { overwrite: overwrite === true });
+            if (!created || !created.uuid) {
+                return { success: false, error: `The editor did not create ${url}` };
+            }
+            return {
+                success: true,
+                message: `Saved a copy as ${created.url || url}. The editor still has ${currentInfo?.url || 'the original'} open.`,
+                data: { url: created.url || url, uuid: created.uuid, source: currentInfo?.url || null }
+            };
+        } catch (err: any) {
+            return { success: false, error: err.message };
+        }
+    }
+
+    private async closeScene(saveChanges?: any): Promise<ToolResponse> {
+        try {
+            const blocked = await this.guardUnsavedChanges(saveChanges, 'closing it');
+            if (blocked) return blocked;
+            const closed = await Editor.Message.request('scene', 'close-scene');
+            if (closed === false) {
+                return { success: false, error: 'The editor did not close the scene' };
+            }
             return {
                 success: true,
                 message: 'Scene closed successfully'
@@ -582,6 +699,12 @@ export class SceneTools implements ToolExecutor {
 
     private async executeComponentMethod(uuid: string, name: string, args: any[]): Promise<ToolResponse> {
         try {
+            if (!uuid) return { success: false, error: 'uuid (the component UUID) is required' };
+            if (!name) return { success: false, error: 'method (the method name) is required' };
+            const component = await Editor.Message.request('scene', 'query-component', uuid).catch(() => null);
+            if (!component) {
+                return { success: false, error: `Component not found: ${uuid}. Pass a component UUID (see component_manage get), not a node UUID.` };
+            }
             const result: any = await Editor.Message.request('scene', 'execute-component-method', {
                 uuid: uuid,
                 name: name,
@@ -604,10 +727,14 @@ export class SceneTools implements ToolExecutor {
                 method: method,
                 args: args
             });
+            // The editor returns undefined both for a method without a return value and for a method that does
+            // not exist, so an undefined result is reported as such instead of as a success story.
             return {
                 success: true,
-                data: result,
-                message: `Scene script ${name}.${method} executed successfully`
+                data: result === undefined ? null : result,
+                message: result === undefined
+                    ? `Scene script ${name || SCENE_SCRIPT_TARGET}.${method} was called and returned nothing (this is also what the editor does when the method does not exist)`
+                    : `Scene script ${name || SCENE_SCRIPT_TARGET}.${method} executed`
             };
         } catch (err: any) {
             return { success: false, error: err.message };
@@ -625,7 +752,8 @@ export class SceneTools implements ToolExecutor {
                 method: 'evalSceneScript',
                 args: [code]
             });
-            return result;
+            // undefined = the scene process has no such method loaded, or no scene process answered
+            return result || { success: false, error: 'The scene process did not answer (is a scene open, and is the scene script of this extension loaded?)' };
         } catch (err: any) {
             return { success: false, error: err.message };
         }
@@ -795,15 +923,15 @@ export class SceneTools implements ToolExecutor {
             case 'get_list':
                 return await this.getSceneList();
             case 'open':
-                return await this.openScene(args.scenePath);
+                return await this.openScene(args.scenePath, args.saveChanges);
             case 'save':
                 return await this.saveScene();
             case 'create':
                 return await this.createScene(args.sceneName, args.savePath);
             case 'save_as':
-                return await this.saveSceneAs(args.path);
+                return await this.saveSceneAs(args.path || args.savePath, args.overwrite);
             case 'close':
-                return await this.closeScene();
+                return await this.closeScene(args.saveChanges);
             case 'inspect_headless':
                 return await HeadlessEditTools.getInstance().inspectHeadless(args);
             case 'edit_headless':
@@ -819,7 +947,7 @@ export class SceneTools implements ToolExecutor {
         
         switch (action) {
             case 'execute_component_method':
-                return await this.executeComponentMethod(args.uuid, args.name, args.args);
+                return await this.executeComponentMethod(args.uuid || args.componentUuid, args.method || args.name, Array.isArray(args.args) ? args.args : []);
             case 'execute_script':
             case 'execute_scene_script':
                 return await this.executeSceneScript(args.name, args.method, args.args);
@@ -859,6 +987,9 @@ export class SceneTools implements ToolExecutor {
         const { action } = args;
         
         switch (action) {
+            case 'get_stats':
+            case 'stats':
+                return await this.getSceneStats();
             case 'check_ready':
                 return await this.querySceneReady();
             case 'check_dirty':
@@ -881,63 +1012,44 @@ export class SceneTools implements ToolExecutor {
             const format = args.format || 'tree';
             const maxDepth = typeof args.maxDepth === 'number' ? args.maxDepth : 20;
             const includeComponents = args.includeComponents !== false;
-            const includeProperties = args.includeProperties !== false;
+            // Property values are large: they are returned only when asked for
+            const includeProperties = args.includeProperties === true;
             const filterNode = args.filterNode ? String(args.filterNode).trim() : null;
+            const options = { format, maxDepth, includeComponents, includeProperties, filterNode };
 
-            let targetSceneFilePath: string | null = null;
-            let sceneAssetUrl: string = args.scenePath || '';
-
-            if (!sceneAssetUrl) {
-                try {
-                    const currentScene = await Editor.Message.request('scene', 'query-current-scene');
-                    if (currentScene && currentScene.url) {
-                        sceneAssetUrl = currentScene.url;
-                    }
-                } catch {}
-            }
-
-            if (sceneAssetUrl) {
-                if (sceneAssetUrl.startsWith('db://')) {
-                    try {
-                        const assetInfo = await Editor.Message.request('asset-db', 'query-asset-info', sceneAssetUrl);
-                        if (assetInfo && assetInfo.file) {
-                            targetSceneFilePath = assetInfo.file;
-                        }
-                    } catch {}
-                } else if (path.isAbsolute(sceneAssetUrl) && fs.existsSync(sceneAssetUrl)) {
-                    targetSceneFilePath = sceneAssetUrl;
+            // An explicit scenePath must resolve; no other scene is read in its place
+            if (args.scenePath) {
+                const requested = String(args.scenePath);
+                let file: string | null = null;
+                if (requested.startsWith('db://')) {
+                    const assetInfo: any = await Editor.Message.request('asset-db', 'query-asset-info', requested).catch(() => null);
+                    file = assetInfo?.file || null;
                 } else {
-                    const candidate = path.join(Editor.Project.path, sceneAssetUrl);
-                    if (fs.existsSync(candidate)) {
-                        targetSceneFilePath = candidate;
+                    const candidate = path.isAbsolute(requested) ? requested : path.join(Editor.Project.path, requested);
+                    file = fs.existsSync(candidate) ? candidate : null;
+                }
+                if (!file || !fs.existsSync(file) || !/[.](scene|prefab)$/i.test(file)) {
+                    return { success: false, error: `Scene not found: ${requested} (expected a .scene or .prefab asset)` };
+                }
+                return this.inspectSceneFromFile(file, options);
+            }
+
+            // No path: the scene that is open in the editor. Its file is read, so unsaved edits are not in the answer.
+            const currentUuid: any = await Editor.Message.request('scene', 'query-current-scene').catch(() => null);
+            if (typeof currentUuid === 'string' && currentUuid) {
+                const assetInfo: any = await Editor.Message.request('asset-db', 'query-asset-info', currentUuid).catch(() => null);
+                if (assetInfo?.file && fs.existsSync(assetInfo.file)) {
+                    const result = this.inspectSceneFromFile(assetInfo.file, options);
+                    const dirty = await Editor.Message.request('scene', 'query-dirty').catch(() => false);
+                    if (result.success && dirty) {
+                        result.warning = `${assetInfo.url} has unsaved changes in the editor; this answer shows the saved file. Use scene_manage hierarchy or node_manage query for the live state.`;
                     }
+                    return result;
                 }
             }
 
-            if (!targetSceneFilePath) {
-                const defaultCandidate = path.join(Editor.Project.path, 'assets', 'scenes', 'game.scene');
-                if (fs.existsSync(defaultCandidate)) {
-                    targetSceneFilePath = defaultCandidate;
-                }
-            }
-
-            if (targetSceneFilePath && fs.existsSync(targetSceneFilePath)) {
-                return this.inspectSceneFromFile(targetSceneFilePath, {
-                    format,
-                    maxDepth,
-                    includeComponents,
-                    includeProperties,
-                    filterNode
-                });
-            }
-
-            return await this.inspectSceneFromLiveEditor({
-                format,
-                maxDepth,
-                includeComponents,
-                includeProperties,
-                filterNode
-            });
+            // A scene that was never saved has no file: answer from the live tree
+            return await this.inspectSceneFromLiveEditor(options);
         } catch (error: any) {
             console.error('[SceneTools] inspectScene error:', error);
             return {
@@ -969,6 +1081,13 @@ export class SceneTools implements ToolExecutor {
                     visited.add(refId);
                     const target = lookup.get(refId);
                     if (!target) return val;
+                    if (target.__type__ === 'cc.Node' || target.__type__ === 'cc.Scene') {
+                        return { $node: target._name || '', uuid: target._id || undefined };
+                    }
+                    if (target.node && target.node.__id__ !== undefined) {
+                        const owner = lookup.get(target.node.__id__);
+                        return { $component: target.__type__, $node: owner?._name || '' };
+                    }
                     return resolveValue(target, visited);
                 }
                 if (Array.isArray(val)) {

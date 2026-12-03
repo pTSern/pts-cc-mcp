@@ -6,6 +6,8 @@ export interface MCPServerSettings {
     allowedOrigins: string[];
     maxConnections: number;
     transport?: 'streamable_http' | 'sse' | 'stdio';
+    /** Set when the user answered "Cancel" to the "create AGENTS.md?" question, so it is asked only once. */
+    agentsDocPromptDismissed?: boolean;
 }
 
 export interface ConnectedEditorInfo {

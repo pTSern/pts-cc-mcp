@@ -11,42 +11,81 @@ export function zodToJSONSchema7(zodObj: any): Record<string, any> {
     }) as Record<string, any>;
 }
 
-/**
- * Recursively cleans a standard JSON schema object to ensure 100% Gemini / Multi-LLM compatibility:
- * 1. Flattens or resolves any $ref pointers
- * 2. Removes $schema, definitions, $defs that may confuse strict LLM parsers
- * 3. Ensures objects with properties have type: 'object'
- */
-export function sanitizeJsonSchemaForGemini(schema: any): any {
-    if (!schema || typeof schema !== 'object') {
+// Keywords whose value is a map of `name -> schema`. The map itself is NOT a schema: its keys are
+// user-chosen names (a tool may have a parameter literally called "properties" or "type").
+const SCHEMA_MAP_KEYWORDS = new Set(['properties', 'patternProperties', 'dependentSchemas']);
+// Keywords whose value is a list of schemas.
+const SCHEMA_LIST_KEYWORDS = new Set(['anyOf', 'oneOf', 'allOf', 'prefixItems']);
+// Keywords whose value is one schema (or, for `items`, possibly a list of schemas).
+const SCHEMA_VALUE_KEYWORDS = new Set(['items', 'additionalProperties', 'not', 'if', 'then', 'else', 'contains', 'propertyNames']);
+// Metadata that strict LLM tool-schema parsers reject.
+const DROPPED_KEYWORDS = new Set(['$schema', '$defs', 'definitions']);
+
+function sanitizeSchemaNode(schema: any): any {
+    // `true` / `false` are valid schemas; anything else that is not an object is left alone
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
         return schema;
     }
 
-    if (Array.isArray(schema)) {
-        return schema.map(item => sanitizeJsonSchemaForGemini(item));
+    // An unexpanded $ref cannot be resolved here: replace it with a generic object so parsers do not crash
+    if (typeof schema.$ref === 'string') {
+        return { type: 'object', description: `Referenced schema: ${schema.$ref}` };
     }
 
     const cleaned: Record<string, any> = {};
 
     for (const [key, value] of Object.entries(schema)) {
-        // Skip metadata fields that cause issues in Gemini / Claude
-        if (key === '$schema' || key === '$defs' || key === 'definitions') {
+        if (DROPPED_KEYWORDS.has(key)) {
             continue;
         }
 
-        // Inline $ref if any
-        if (key === '$ref' && typeof value === 'string') {
-            // If there's an unexpanded $ref, replace with generic object to prevent parser crash
-            return { type: 'object', description: `Referenced schema: ${value}` };
+        if (SCHEMA_MAP_KEYWORDS.has(key)) {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                const map: Record<string, any> = {};
+                for (const [name, sub] of Object.entries(value as Record<string, any>)) {
+                    map[name] = sanitizeSchemaNode(sub);
+                }
+                cleaned[key] = map;
+            }
+            continue;
         }
 
-        cleaned[key] = sanitizeJsonSchemaForGemini(value);
+        if (SCHEMA_LIST_KEYWORDS.has(key)) {
+            cleaned[key] = Array.isArray(value) ? value.map(sanitizeSchemaNode) : value;
+            continue;
+        }
+
+        if (SCHEMA_VALUE_KEYWORDS.has(key)) {
+            cleaned[key] = Array.isArray(value) ? value.map(sanitizeSchemaNode) : sanitizeSchemaNode(value);
+            continue;
+        }
+
+        // Plain-value keywords (type, enum, default, description, required, const, examples, ...) are copied as is
+        cleaned[key] = value;
     }
 
-    // Ensure type: 'object' if properties are defined
+    // An object schema must say so
     if (cleaned.properties && !cleaned.type) {
         cleaned.type = 'object';
     }
 
+    // Gemini and OpenAI strict mode reject an array that does not describe its items
+    if (cleaned.type === 'array' && cleaned.items === undefined) {
+        cleaned.items = {};
+    }
+
     return cleaned;
+}
+
+/**
+ * Cleans a JSON schema for Gemini / multi-LLM tool calling:
+ * 1. Replaces unresolved $ref pointers with a generic object
+ * 2. Removes $schema, definitions, $defs that confuse strict LLM parsers
+ * 3. Ensures objects with properties have type: 'object'
+ * 4. Ensures arrays have an `items` schema
+ *
+ * The walk follows the schema grammar, so parameter names inside `properties` are never mistaken for keywords.
+ */
+export function sanitizeJsonSchemaForGemini(schema: any): any {
+    return sanitizeSchemaNode(schema);
 }

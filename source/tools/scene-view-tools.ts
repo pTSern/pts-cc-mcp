@@ -165,10 +165,34 @@ export class SceneViewTools implements ToolExecutor {
                 return await this.handleViewModeControl({ action: 'set_grid', gridVisible: args?.visible ?? true });
             case 'gizmo_mode':
                 return await this.handleGizmoManagement({ action: 'change_tool', toolName: args?.mode || 'position' });
-            case 'camera_focus':
-            case 'camera_view':
-            default:
+            case 'camera_focus': {
+                const uuids: string[] = Array.isArray(args?.nodeUuids)
+                    ? args.nodeUuids
+                    : (args?.nodeUuid ? [args.nodeUuid] : []);
+                // An unknown UUID would make the editor frame nothing while reporting success
+                for (const uuid of uuids) {
+                    const node = await Editor.Message.request('scene', 'query-node', uuid).catch(() => null);
+                    if (!node) return { success: false, error: `Node not found: ${uuid}` };
+                }
+                return await this.focusCameraOnNodes(uuids);
+            }
+            case 'camera_view': {
+                const mode = typeof args?.viewMode === 'string' ? args.viewMode.toUpperCase() : '';
+                if (!mode) return await this.queryViewMode2D3D();
+                if (mode !== '2D' && mode !== '3D') {
+                    return { success: false, error: `Unsupported viewMode "${args.viewMode}". Use "2D" or "3D".` };
+                }
+                return await this.changeViewMode2D3D(mode === '2D');
+            }
+            case 'focus_on_nodes':
+            case 'align_camera_with_view':
+            case 'align_view_with_node':
                 return await this.handleCameraControl(args);
+            default:
+                return {
+                    success: false,
+                    error: `Unknown scene_view_control action: "${action}". Valid actions: camera_focus, camera_view, grid_toggle, gizmo_mode, reference_image, screenshot, selection_query, selection_set`
+                };
         }
     }
 
@@ -237,21 +261,48 @@ export class SceneViewTools implements ToolExecutor {
             }
 
             const uuidsToSelect: string[] = [];
-            if (Array.isArray(options.nodeUuids)) {
-                uuidsToSelect.push(...options.nodeUuids);
-            }
-            if (Array.isArray(options.nodePaths)) {
-                for (const p of options.nodePaths) {
-                    try {
-                        const nodeInfo: any = await Editor.Message.request('scene', 'query-node-by-path', p);
-                        if (nodeInfo && nodeInfo.uuid) uuidsToSelect.push(nodeInfo.uuid);
-                    } catch (e) {
-                        // ignore path resolution failure
+            const notFound: string[] = [];
+            const wantedUuids: string[] = [
+                ...(Array.isArray(options.nodeUuids) ? options.nodeUuids : []),
+                ...(typeof options.nodeUuid === 'string' && options.nodeUuid ? [options.nodeUuid] : [])
+            ];
+            const wantedPaths: string[] = [
+                ...(Array.isArray(options.nodePaths) ? options.nodePaths : []),
+                ...(typeof options.nodePath === 'string' && options.nodePath ? [options.nodePath] : [])
+            ];
+
+            if (wantedUuids.length > 0 || wantedPaths.length > 0) {
+                // One tree query resolves both paths and UUIDs; anything unknown is reported, not skipped
+                const tree: any = await Editor.Message.request('scene', 'query-node-tree');
+                const byPath = new Map<string, string[]>();
+                const known = new Set<string>();
+                const walk = (node: any, parentPath: string, isRoot: boolean) => {
+                    const nodePath = isRoot ? '' : (parentPath ? `${parentPath}/${node.name}` : node.name);
+                    if (!isRoot) {
+                        known.add(node.uuid);
+                        byPath.set(nodePath, [...(byPath.get(nodePath) || []), node.uuid]);
                     }
+                    for (const child of node.children || []) walk(child, nodePath, false);
+                };
+                if (tree) walk(tree, '', true);
+
+                for (const uuid of wantedUuids) {
+                    if (known.has(uuid)) uuidsToSelect.push(uuid);
+                    else notFound.push(String(uuid));
+                }
+                for (const nodePath of wantedPaths) {
+                    const hits = byPath.get(String(nodePath).split('/').filter(Boolean).join('/')) || [];
+                    if (hits.length === 1) uuidsToSelect.push(hits[0]);
+                    else notFound.push(hits.length > 1 ? `${nodePath} (${hits.length} nodes have this path; use a UUID)` : String(nodePath));
+                }
+                if (notFound.length > 0) {
+                    return { success: false, error: `Node not found: ${notFound.join(', ')}. The selection was not changed.` };
                 }
             }
 
             if (Editor.Selection && uuidsToSelect.length > 0) {
+                // "set" replaces the selection
+                Editor.Selection.clear('node');
                 Editor.Selection.select('node', uuidsToSelect);
             }
 

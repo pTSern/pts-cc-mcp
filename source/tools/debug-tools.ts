@@ -14,8 +14,53 @@ export class DebugTools implements ToolExecutor {
     }
 
     private setupConsoleCapture(): void {
-        // Console capture setup - implementation depends on Editor API availability
-        console.log('Console capture setup initialized');
+        // The editor has no API to subscribe to its console from an extension. Console output is read from
+        // the editor's own log file instead (temp/logs/project.log), see getConsoleLogs().
+    }
+
+    /** Bytes read from the end of the log file for one request (the file can grow to many MB). */
+    private static readonly LOG_TAIL_BYTES = 1024 * 1024;
+    /** "12-3-2026 11:34:15 - warn: message" */
+    private static readonly LOG_LINE_RE = /^(\d{1,2}-\d{1,2}-\d{4} \d{1,2}:\d{2}:\d{2}) - ([A-Za-z]+): ?(.*)$/;
+    private static readonly LOG_LEVELS = new Set(['error', 'warn', 'warning', 'info', 'log', 'debug']);
+
+    /** Read at most `maxBytes` from the end of a file, starting at a line boundary. */
+    private readLogTail(filePath: string, maxBytes: number = DebugTools.LOG_TAIL_BYTES): { text: string; truncated: boolean; size: number } {
+        const size = fs.statSync(filePath).size;
+        const start = Math.max(0, size - maxBytes);
+        const fd = fs.openSync(filePath, 'r');
+        try {
+            const buffer = Buffer.alloc(size - start);
+            fs.readSync(fd, buffer, 0, buffer.length, start);
+            let text = buffer.toString('utf8');
+            if (start > 0) {
+                const firstBreak = text.indexOf('\n');
+                text = firstBreak >= 0 ? text.slice(firstBreak + 1) : text;
+            }
+            return { text, truncated: start > 0, size };
+        } finally {
+            fs.closeSync(fd);
+        }
+    }
+
+    /** Split log text into entries; lines without a timestamp (stack traces) belong to the entry before them. */
+    private parseLogEntries(text: string): Array<{ timestamp: string; type: string; message: string }> {
+        const entries: Array<{ timestamp: string; type: string; message: string }> = [];
+        for (const line of text.split(/\r?\n/)) {
+            const match = DebugTools.LOG_LINE_RE.exec(line);
+            if (match) {
+                entries.push({ timestamp: match[1], type: match[2].toLowerCase(), message: match[3] });
+            } else if (entries.length > 0 && line.trim()) {
+                const last = entries[entries.length - 1];
+                if (last.message.length < 2000) last.message += '\n' + line;
+            }
+        }
+        return entries;
+    }
+
+    private clampCount(value: any, fallback: number, max: number): number {
+        const n = Math.floor(Number(value));
+        return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback;
     }
 
     public addConsoleMessage(message: ConsoleMessage): void {
@@ -422,24 +467,46 @@ export class DebugTools implements ToolExecutor {
     }
 
     // Original implementation methods (preserved for backward compatibility)
-    private async getConsoleLogs(limit: number = 100, filter: string = 'all'): Promise<ToolResponse> {
-        let logs = this.consoleMessages;
-        
-        if (filter !== 'all') {
-            logs = logs.filter(log => log.type === filter);
-        }
-        
-        const recentLogs = logs.slice(-limit);
-        
-        return {
-            success: true,
-            message: `✅ Retrieved ${recentLogs.length} console logs`,
-            data: {
-                total: logs.length,
-                returned: recentLogs.length,
-                logs: recentLogs
+    /**
+     * Latest editor console entries, read from the editor's log file.
+     * @param filter a level ("error" | "warn" | "info" | "log") or any other text, matched against the message
+     */
+    private async getConsoleLogs(limit: number = 50, filter: string = 'all'): Promise<ToolResponse> {
+        try {
+            const logFilePath = this.findLogFilePath();
+            if (!logFilePath) {
+                return { success: false, error: 'Editor log file not found (temp/logs/project.log).' };
             }
-        };
+            const tail = this.readLogTail(logFilePath);
+            let logs = this.parseLogEntries(tail.text);
+
+            const wanted = typeof filter === 'string' ? filter.trim().toLowerCase() : '';
+            if (wanted && wanted !== 'all') {
+                if (DebugTools.LOG_LEVELS.has(wanted)) {
+                    const level = wanted === 'warning' ? 'warn' : wanted;
+                    logs = logs.filter(log => log.type === level || (level === 'warn' && log.type === 'warning'));
+                } else {
+                    logs = logs.filter(log => log.message.toLowerCase().includes(wanted));
+                }
+            }
+
+            const count = this.clampCount(limit, 50, 500);
+            const recentLogs = logs.slice(-count);
+            return {
+                success: true,
+                message: `✅ Retrieved ${recentLogs.length} console log(s)`,
+                data: {
+                    source: 'temp/logs/project.log',
+                    filter: wanted || 'all',
+                    total: logs.length,
+                    returned: recentLogs.length,
+                    olderEntriesNotScanned: tail.truncated,
+                    logs: recentLogs
+                }
+            };
+        } catch (error: any) {
+            return { success: false, error: `Failed to read editor logs: ${error.message}` };
+        }
     }
 
     private async clearConsole(): Promise<ToolResponse> {
@@ -462,8 +529,8 @@ export class DebugTools implements ToolExecutor {
     private async getEditorInfo(): Promise<ToolResponse> {
         const info = {
             editor: {
-                version: Editor.versions?.editor || 'Unknown',
-                cocosVersion: Editor.versions?.cocos || 'Unknown',
+                version: (Editor as any).App?.version || Editor.versions?.editor || 'Unknown',
+                cocosVersion: (Editor as any).App?.version || Editor.versions?.cocos || 'Unknown',
                 platform: process.platform,
                 arch: process.arch,
                 nodeVersion: process.version
@@ -513,7 +580,6 @@ export class DebugTools implements ToolExecutor {
     private async getProjectLogs(lines: number = 100, filterKeyword?: string, logLevel: string = 'ALL'): Promise<ToolResponse> {
         try {
             const logFilePath = this.findLogFilePath();
-            
             if (!logFilePath) {
                 return {
                     success: false,
@@ -521,33 +587,32 @@ export class DebugTools implements ToolExecutor {
                 };
             }
 
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const logLines = logContent.split('\n').filter(line => line.trim() !== '');
-            
-            const recentLines = logLines.slice(-lines);
-            let filteredLines = recentLines;
-            
-            if (logLevel !== 'ALL') {
-                filteredLines = filteredLines.filter(line => 
-                    line.includes(`[${logLevel}]`) || line.includes(logLevel.toLowerCase())
-                );
+            const tail = this.readLogTail(logFilePath);
+            const logLines = tail.text.split(/\r?\n/).filter(line => line.trim() !== '');
+            const count = this.clampCount(lines, 100, 2000);
+
+            let filteredLines = logLines;
+            const level = typeof logLevel === 'string' ? logLevel.trim().toLowerCase() : 'all';
+            if (level && level !== 'all') {
+                // Entry lines look like "<date> <time> - <level>: ..."; continuation lines are dropped by a level filter
+                const marker = ` - ${level === 'warning' ? 'warn' : level}:`;
+                filteredLines = filteredLines.filter(line => line.toLowerCase().includes(marker));
             }
-            
             if (filterKeyword) {
-                filteredLines = filteredLines.filter(line => 
-                    line.toLowerCase().includes(filterKeyword.toLowerCase())
-                );
+                const keyword = String(filterKeyword).toLowerCase();
+                filteredLines = filteredLines.filter(line => line.toLowerCase().includes(keyword));
             }
-            
+            filteredLines = filteredLines.slice(-count);
+
             return {
                 success: true,
-                message: `✅ Retrieved ${filteredLines.length} log entries`,
+                message: `✅ Retrieved ${filteredLines.length} log line(s)`,
                 data: {
-                    totalLines: logLines.length,
-                    requestedLines: lines,
-                    filteredLines: filteredLines.length,
-                    logLevel: logLevel,
+                    requestedLines: count,
+                    returnedLines: filteredLines.length,
+                    logLevel: level || 'all',
                     filterKeyword: filterKeyword || null,
+                    olderLinesNotScanned: tail.truncated,
                     logs: filteredLines,
                     logFilePath: logFilePath
                 }
@@ -563,7 +628,6 @@ export class DebugTools implements ToolExecutor {
     private async getLogFileInfo(): Promise<ToolResponse> {
         try {
             const logFilePath = this.findLogFilePath();
-            
             if (!logFilePath) {
                 return {
                     success: false,
@@ -572,9 +636,6 @@ export class DebugTools implements ToolExecutor {
             }
 
             const stats = fs.statSync(logFilePath);
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const lineCount = logContent.split('\n').filter(line => line.trim() !== '').length;
-            
             return {
                 success: true,
                 message: '✅ Log file information retrieved',
@@ -583,7 +644,6 @@ export class DebugTools implements ToolExecutor {
                     fileSize: stats.size,
                     fileSizeFormatted: this.formatFileSize(stats.size),
                     lastModified: stats.mtime.toISOString(),
-                    lineCount: lineCount,
                     created: stats.birthtime.toISOString(),
                     accessible: true
                 }
@@ -596,10 +656,13 @@ export class DebugTools implements ToolExecutor {
         }
     }
 
+    /** Plain-text search (case-insensitive) in the last part of the log; `pattern` is not a regular expression. */
     private async searchProjectLogs(pattern: string, maxResults: number = 20, contextLines: number = 2): Promise<ToolResponse> {
         try {
+            if (!pattern || typeof pattern !== 'string') {
+                return { success: false, error: 'pattern (text to search for) is required' };
+            }
             const logFilePath = this.findLogFilePath();
-            
             if (!logFilePath) {
                 return {
                     success: false,
@@ -607,53 +670,31 @@ export class DebugTools implements ToolExecutor {
                 };
             }
 
-            const logContent = fs.readFileSync(logFilePath, 'utf8');
-            const logLines = logContent.split('\n');
-            
-            let regex: RegExp;
-            try {
-                regex = new RegExp(pattern, 'gi');
-            } catch {
-                regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-            }
-            
+            const tail = this.readLogTail(logFilePath, 4 * DebugTools.LOG_TAIL_BYTES);
+            const logLines = tail.text.split(/\r?\n/);
+            const needle = pattern.toLowerCase();
+            const max = this.clampCount(maxResults, 20, 200);
+            const context = Math.min(Math.max(0, Math.floor(Number(contextLines)) || 0), 10);
+
             const matches: any[] = [];
-            let resultCount = 0;
-            
-            for (let i = 0; i < logLines.length && resultCount < maxResults; i++) {
-                const line = logLines[i];
-                if (regex.test(line)) {
-                    const contextStart = Math.max(0, i - contextLines);
-                    const contextEnd = Math.min(logLines.length - 1, i + contextLines);
-                    
-                    const contextLinesArray = [];
-                    for (let j = contextStart; j <= contextEnd; j++) {
-                        contextLinesArray.push({
-                            lineNumber: j + 1,
-                            content: logLines[j],
-                            isMatch: j === i
-                        });
-                    }
-                    
-                    matches.push({
-                        lineNumber: i + 1,
-                        matchedLine: line,
-                        context: contextLinesArray
-                    });
-                    
-                    resultCount++;
-                    regex.lastIndex = 0;
+            for (let i = 0; i < logLines.length && matches.length < max; i++) {
+                if (!logLines[i].toLowerCase().includes(needle)) continue;
+                const contextLinesArray = [];
+                for (let j = Math.max(0, i - context); j <= Math.min(logLines.length - 1, i + context); j++) {
+                    contextLinesArray.push({ content: logLines[j], isMatch: j === i });
                 }
+                matches.push({ matchedLine: logLines[i], context: contextLinesArray });
             }
-            
+
             return {
                 success: true,
-                message: `✅ Found ${matches.length} matches for pattern "${pattern}"`,
+                message: `✅ Found ${matches.length} match(es) for "${pattern}"`,
                 data: {
                     pattern: pattern,
                     totalMatches: matches.length,
-                    maxResults: maxResults,
-                    contextLines: contextLines,
+                    maxResults: max,
+                    contextLines: context,
+                    olderLinesNotScanned: tail.truncated,
                     logFilePath: logFilePath,
                     matches: matches
                 }
@@ -666,7 +707,6 @@ export class DebugTools implements ToolExecutor {
         }
     }
 
-    // Helper methods
     private findLogFilePath(): string | null {
         const possiblePaths = [
             Editor.Project ? Editor.Project.path : null,

@@ -2,6 +2,7 @@ import { ToolDefinition, ToolResponse, ToolExecutor, NodeInfo } from '../types';
 import { ComponentTools } from './component-tools';
 import { EXTENSION_NAME, SCENE_SCRIPT_TARGET } from '../constants';
 import { HeadlessEditTools } from './headless-edit-tools';
+import { compEnabledOf, compTypeOf, dumpValue, findCompIndexes } from '../utils/dump-utils';
 
 declare const Editor: any;
 
@@ -522,10 +523,30 @@ export class NodeTools implements ToolExecutor {
             });
         }
 
-        // Default: query / inspect
+        if (action === 'duplicate' || action === 'duplicate_headless') {
+            return await headless.executeChain({
+                targetFile,
+                chain: [{
+                    action: 'duplicate_node',
+                    nodePath: args?.uuid || args?.nodeUuid || args?.nodePath || args?.path,
+                    name: args?.name
+                }],
+                dryRun: args?.dryRun
+            });
+        }
+
+        const readActions = ['query', 'query_headless', 'inspect', 'inspect_headless', 'node_tree', 'info', 'tree'];
+        if (!readActions.includes(action)) {
+            return {
+                success: false,
+                error: `"${action}" is not available for file (headless) editing. Headless node actions: create, delete, duplicate, transform, reparent, set_active, find_nodes, query, edit_headless`
+            };
+        }
+
+        // query / inspect
         return await headless.inspectHeadless({
             targetFile,
-            targetNode: args?.name || args?.pattern || args?.uuid || args?.nodeUuid || args?.path,
+            targetNode: args?.nodePath || args?.name || args?.pattern || args?.uuid || args?.nodeUuid || args?.path,
             includeComponents: args?.includeComponents
         });
     }
@@ -552,6 +573,27 @@ export class NodeTools implements ToolExecutor {
                 }
                 return await this.findNodeByName(args.name);
                 
+            case 'find_by_path':
+                if (!args.path && !args.pattern && !args.name) {
+                    return { success: false, error: 'path required for find_by_path action (e.g. "Canvas/Panel/Button")' };
+                }
+                return await this.findNodeByPath(args.path || args.pattern || args.name);
+
+            case 'get_children':
+                if (!args.uuid && !args.path) {
+                    return { success: false, error: 'nodeUuid or path required for get_children action' };
+                }
+                return await this.getNodeChildren(args.uuid || args.path);
+
+            case 'get_parent':
+                if (!args.uuid && !args.path) {
+                    return { success: false, error: 'nodeUuid or path required for get_parent action' };
+                }
+                return await this.getNodeParent(args.uuid || args.path);
+
+            case 'dump_tree':
+                return await this.getNodeTree(args.uuid, args.maxDepth || 10);
+
             case 'list_all':
                 return await this.getAllNodes();
                 
@@ -584,6 +626,12 @@ export class NodeTools implements ToolExecutor {
                     return { success: false, error: 'UUID required for delete action' };
                 }
                 return await this.deleteNode(args.uuid);
+
+            case 'duplicate':
+                if (!args.uuid) {
+                    return { success: false, error: 'UUID required for duplicate action' };
+                }
+                return await this.duplicateNode(args.uuid, args.includeChildren);
                 
             default:
                 return { success: false, error: `Unknown lifecycle action: ${action}` };
@@ -656,7 +704,7 @@ export class NodeTools implements ToolExecutor {
                 if (!args.nodeUuid || !args.newParentUuid) {
                     return { success: false, error: 'nodeUuid and newParentUuid required for move action' };
                 }
-                return await this.moveNode(args.nodeUuid, args.newParentUuid, args.siblingIndex);
+                return await this.moveNode(args.nodeUuid, args.newParentUuid, args.siblingIndex, args.keepWorldTransform);
                 
             case 'duplicate':
                 if (!args.uuid) {
@@ -672,13 +720,15 @@ export class NodeTools implements ToolExecutor {
     private async handleNodeClipboard(args: any): Promise<ToolResponse> {
         const { action } = args;
         
+        // Accept a single nodeUuid as well as the uuids list
+        const uuids = args.uuids || args.nodeUuid || args.uuid;
         switch (action) {
             case 'copy':
-                return await this.copyNode(args.uuids);
+                return await this.copyNode(uuids);
             case 'paste':
-                return await this.pasteNode(args.target, args.uuids, args.keepWorldTransform);
+                return await this.pasteNode(args.target || args.parentUuid || args.nodeUuid, uuids, args.keepWorldTransform);
             case 'cut':
-                return await this.cutNode(args.uuids);
+                return await this.cutNode(uuids);
             default:
                 return { success: false, error: `Unknown clipboard action: ${action}` };
         }
@@ -688,6 +738,12 @@ export class NodeTools implements ToolExecutor {
         const { action } = args;
         
         switch (action) {
+            case 'set_active': {
+                const uuid = args.uuid || args.nodeUuid;
+                if (!uuid) return { success: false, error: 'nodeUuid required for set_active action' };
+                if (typeof args.active !== 'boolean') return { success: false, error: 'active (true or false) required for set_active action' };
+                return await this.setNodeProperties(uuid, { active: args.active });
+            }
             case 'reset_property':
                 return await this.resetNodeProperty(args.uuid, args.path);
             case 'reset_transform':
@@ -715,7 +771,22 @@ export class NodeTools implements ToolExecutor {
     // Implementation methods
     private async createNode(args: any): Promise<ToolResponse> {
         try {
-            let targetParentUuid = args.parentUuid;
+            let targetParentUuid = args.parentUuid || args.parent;
+
+            // A parent given by path ("Canvas/Panel") is resolved first; a parent that does not exist is an error,
+            // not a silent fallback to the scene root
+            if (!targetParentUuid && args.parentPath) {
+                const resolvedParent = await this.resolveNodeRef(args.parentPath);
+                if ('error' in resolvedParent) {
+                    return { success: false, error: `Parent ${resolvedParent.error.replace(/^Node /, 'node ')}` };
+                }
+                targetParentUuid = resolvedParent.uuid;
+            } else if (targetParentUuid) {
+                const parentDump = await Editor.Message.request('scene', 'query-node', targetParentUuid).catch(() => null);
+                if (!parentDump) {
+                    return { success: false, error: `Parent node not found: ${targetParentUuid}` };
+                }
+            }
 
             // If no parent UUID provided, get scene root
             if (!targetParentUuid) {
@@ -791,6 +862,9 @@ export class NodeTools implements ToolExecutor {
             // Create node
             const nodeUuid = await Editor.Message.request('scene', 'create-node', createNodeOptions);
             const uuid = Array.isArray(nodeUuid) ? nodeUuid[0] : nodeUuid;
+            if (!uuid) {
+                return { success: false, error: `The editor did not create node '${args.name}' (is a scene open?)` };
+            }
 
             // Handle sibling index
             if (args.siblingIndex !== undefined && args.siblingIndex >= 0 && uuid && targetParentUuid) {
@@ -830,19 +904,20 @@ export class NodeTools implements ToolExecutor {
                 }
             }
 
-            // Set initial transform if provided
-            if (args.initialTransform && uuid) {
-                try {
-                    await new Promise(r => setTimeout(r, 150));
-                    await this.setNodeTransform({
-                        uuid: uuid,
-                        position: args.initialTransform.position,
-                        rotation: args.initialTransform.rotation,
-                        scale: args.initialTransform.scale
-                    });
-                    console.log('Initial transform applied successfully');
-                } catch (err) {
-                    console.warn('Failed to set initial transform:', err);
+            // Set initial transform / state if provided (top-level arguments, or the legacy initialTransform object)
+            const initial = {
+                position: args.position ?? args.initialTransform?.position,
+                rotation: args.rotation ?? args.initialTransform?.rotation,
+                scale: args.scale ?? args.initialTransform?.scale,
+                size: args.size,
+                anchor: args.anchor,
+                active: typeof args.active === 'boolean' ? args.active : undefined
+            };
+            let initialWarning: string | undefined;
+            if (Object.values(initial).some(v => v !== undefined)) {
+                const applied = await this.setNodeProperties(uuid, initial);
+                if (!applied.success) {
+                    initialWarning = `Node created, but its initial properties were not applied: ${applied.error}`;
                 }
             }
 
@@ -882,6 +957,7 @@ export class NodeTools implements ToolExecutor {
                     assetUuid: finalAssetUuid,
                     message: successMessage
                 },
+                ...(initialWarning ? { warning: initialWarning } : {}),
                 verificationData: verificationData
             };
 
@@ -899,25 +975,25 @@ export class NodeTools implements ToolExecutor {
             if (!nodeData) {
                 return {
                     success: false,
-                    error: 'Node not found or invalid response'
+                    error: `Node not found: ${uuid}`
                 };
             }
 
             const info: NodeInfo = {
-                uuid: nodeData.uuid?.value || uuid,
-                name: nodeData.name?.value || 'Unknown',
-                active: nodeData.active?.value !== undefined ? nodeData.active.value : true,
-                position: nodeData.position?.value || { x: 0, y: 0, z: 0 },
-                rotation: nodeData.rotation?.value || { x: 0, y: 0, z: 0 },
-                scale: nodeData.scale?.value || { x: 1, y: 1, z: 1 },
+                uuid: dumpValue(nodeData.uuid, uuid),
+                name: dumpValue(nodeData.name, 'Unknown'),
+                active: dumpValue(nodeData.active, true),
+                position: dumpValue(nodeData.position, { x: 0, y: 0, z: 0 }),
+                rotation: dumpValue(nodeData.rotation, { x: 0, y: 0, z: 0 }),
+                scale: dumpValue(nodeData.scale, { x: 1, y: 1, z: 1 }),
                 parent: nodeData.parent?.value?.uuid || null,
                 children: nodeData.children || [],
                 components: (nodeData.__comps__ || []).map((comp: any) => ({
-                    type: comp.__type__ || 'Unknown',
-                    enabled: comp.enabled !== undefined ? comp.enabled : true
+                    type: compTypeOf(comp),
+                    enabled: compEnabledOf(comp)
                 })),
-                layer: nodeData.layer?.value || 1073741824,
-                mobility: nodeData.mobility?.value || 0
+                layer: dumpValue(nodeData.layer, 1073741824),
+                mobility: dumpValue(nodeData.mobility, 0)
             };
             return { success: true, data: info };
         } catch (err: any) {
@@ -925,37 +1001,50 @@ export class NodeTools implements ToolExecutor {
         }
     }
 
+    /** Walk the editor's node tree, giving every node its full path ("Canvas/Panel/Button"). */
+    private async walkSceneTree(visit: (node: any, nodePath: string, parent: any | null) => void): Promise<any | null> {
+        const tree: any = await Editor.Message.request('scene', 'query-node-tree');
+        if (!tree) return null;
+        const walk = (node: any, parentPath: string, parent: any | null, isRoot: boolean) => {
+            // The root (scene, or prefab root wrapper) is not part of node paths
+            const nodePath = isRoot ? '' : (parentPath ? `${parentPath}/${node.name}` : node.name);
+            if (!isRoot) visit(node, nodePath, parent);
+            for (const child of node.children || []) {
+                walk(child, nodePath, node, false);
+            }
+        };
+        walk(tree, '', null, true);
+        return tree;
+    }
+
+    /** Resolve "Canvas/Panel" (or a UUID) to a node of the open scene. Fails when the path is ambiguous. */
+    private async resolveNodeRef(ref: string): Promise<{ uuid: string; name: string; path: string } | { error: string }> {
+        const wanted = String(ref || '').trim().replace(/^\/+|\/+$/g, '');
+        if (!wanted) return { error: 'A node path or UUID is required' };
+        const matches: Array<{ uuid: string; name: string; path: string }> = [];
+        let byUuid: { uuid: string; name: string; path: string } | null = null;
+        const tree = await this.walkSceneTree((node, nodePath) => {
+            if (node.uuid === wanted) byUuid = { uuid: node.uuid, name: node.name, path: nodePath };
+            if (nodePath === wanted) matches.push({ uuid: node.uuid, name: node.name, path: nodePath });
+        });
+        if (!tree) return { error: 'No scene is open' };
+        if (byUuid) return byUuid;
+        if (tree.uuid === wanted) return { uuid: tree.uuid, name: tree.name, path: '' };
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+            return { error: `Node path "${wanted}" is ambiguous: ${matches.length} nodes have it. Use a UUID (${matches.map(m => m.uuid).join(', ')}).` };
+        }
+        return { error: `Node not found: "${wanted}"` };
+    }
+
     private async findNodes(pattern: string, exactMatch: boolean = false): Promise<ToolResponse> {
         try {
-            const tree = await Editor.Message.request('scene', 'query-node-tree');
             const nodes: any[] = [];
-
-            const searchTree = (node: any, currentPath: string = '') => {
-                const nodePath = currentPath ? `${currentPath}/${node.name}` : node.name;
-
-                const matches = exactMatch ?
-                    node.name === pattern :
-                    node.name.toLowerCase().includes(pattern.toLowerCase());
-
-                if (matches) {
-                    nodes.push({
-                        uuid: node.uuid,
-                        name: node.name,
-                        path: nodePath
-                    });
-                }
-
-                if (node.children) {
-                    for (const child of node.children) {
-                        searchTree(child, nodePath);
-                    }
-                }
-            };
-
-            if (tree) {
-                searchTree(tree);
-            }
-
+            const needle = String(pattern).toLowerCase();
+            await this.walkSceneTree((node, nodePath) => {
+                const matches = exactMatch ? node.name === pattern : String(node.name).toLowerCase().includes(needle);
+                if (matches) nodes.push({ uuid: node.uuid, name: node.name, path: nodePath });
+            });
             return { success: true, data: nodes };
         } catch (err: any) {
             return { success: false, error: err.message };
@@ -964,66 +1053,89 @@ export class NodeTools implements ToolExecutor {
 
     private async findNodeByName(name: string): Promise<ToolResponse> {
         try {
-            const tree = await Editor.Message.request('scene', 'query-node-tree');
-            const foundNode = this.searchNodeInTree(tree, name);
-            if (foundNode) {
-                return {
-                    success: true,
-                    data: {
-                        uuid: foundNode.uuid,
-                        name: foundNode.name,
-                        path: this.getNodePath(foundNode)
-                    }
-                };
-            } else {
+            const found: any[] = [];
+            await this.walkSceneTree((node, nodePath) => {
+                if (node.name === name) found.push({ uuid: node.uuid, name: node.name, path: nodePath });
+            });
+            if (found.length === 0) {
                 return { success: false, error: `Node '${name}' not found` };
             }
+            return {
+                success: true,
+                data: found.length === 1
+                    ? found[0]
+                    : { ...found[0], matchCount: found.length, matches: found },
+                ...(found.length > 1 ? { warning: `${found.length} nodes are named '${name}'; the first one is returned. See data.matches.` } : {})
+            };
         } catch (err: any) {
             return { success: false, error: err.message };
         }
     }
 
-    private searchNodeInTree(node: any, targetName: string): any {
-        if (node.name === targetName) {
-            return node;
+    private async findNodeByPath(nodePath: string): Promise<ToolResponse> {
+        try {
+            const resolved = await this.resolveNodeRef(nodePath);
+            if ('error' in resolved) return { success: false, error: resolved.error };
+            return { success: true, data: resolved };
+        } catch (err: any) {
+            return { success: false, error: err.message };
         }
-        
-        if (node.children) {
-            for (const child of node.children) {
-                const found = this.searchNodeInTree(child, targetName);
-                if (found) {
-                    return found;
+    }
+
+    private async getNodeChildren(ref: string): Promise<ToolResponse> {
+        try {
+            const resolved = await this.resolveNodeRef(ref);
+            if ('error' in resolved) return { success: false, error: resolved.error };
+            const children: any[] = [];
+            await this.walkSceneTree((node, nodePath, parent) => {
+                if (parent && parent.uuid === resolved.uuid) {
+                    children.push({ uuid: node.uuid, name: node.name, path: nodePath, active: node.active, childCount: (node.children || []).length });
                 }
-            }
+            });
+            return { success: true, data: { node: resolved, count: children.length, children } };
+        } catch (err: any) {
+            return { success: false, error: err.message };
         }
-        
-        return null;
+    }
+
+    private async getNodeParent(ref: string): Promise<ToolResponse> {
+        try {
+            const resolved = await this.resolveNodeRef(ref);
+            if ('error' in resolved) return { success: false, error: resolved.error };
+            let parent: any = null;
+            let parentPath = '';
+            const paths = new Map<string, string>();
+            const tree = await this.walkSceneTree((node, nodePath, parentNode) => {
+                paths.set(node.uuid, nodePath);
+                if (node.uuid === resolved.uuid) parent = parentNode;
+            });
+            if (parent) parentPath = paths.get(parent.uuid) || '';
+            return {
+                success: true,
+                data: {
+                    node: resolved,
+                    parent: parent
+                        ? { uuid: parent.uuid, name: parent.name, path: parentPath, isSceneRoot: Boolean(tree && tree.uuid === parent.uuid) }
+                        : null
+                }
+            };
+        } catch (err: any) {
+            return { success: false, error: err.message };
+        }
     }
 
     private async getAllNodes(): Promise<ToolResponse> {
         try {
-            const tree = await Editor.Message.request('scene', 'query-node-tree');
             const nodes: any[] = [];
-
-            const traverseTree = (node: any) => {
+            await this.walkSceneTree((node, nodePath) => {
                 nodes.push({
                     uuid: node.uuid,
                     name: node.name,
                     type: node.type,
                     active: node.active,
-                    path: this.getNodePath(node)
+                    path: nodePath
                 });
-
-                if (node.children) {
-                    for (const child of node.children) {
-                        traverseTree(child);
-                    }
-                }
-            };
-
-            if (tree && tree.children) {
-                traverseTree(tree);
-            }
+            });
 
             return {
                 success: true,
@@ -1037,163 +1149,119 @@ export class NodeTools implements ToolExecutor {
         }
     }
 
-    private getNodePath(node: any): string {
-        const path = [node.name];
-        let current = node.parent;
-        while (current && current.name !== 'Canvas') {
-            path.unshift(current.name);
-            current = current.parent;
+    /** `set-property` resolves with `false` when the node or the path does not exist. */
+    private async setDumpProperty(uuid: string, propertyPath: string, dump: any): Promise<void> {
+        const ok = await Editor.Message.request('scene', 'set-property', { uuid, path: propertyPath, dump });
+        if (ok === false) {
+            throw new Error(`The editor rejected "${propertyPath}"`);
         }
-        return path.join('/');
+    }
+
+    /**
+     * Set the content size / anchor of a 2D node through its cc.UITransform (added when missing).
+     */
+    private async setUITransform(uuid: string, size?: any, anchor?: any): Promise<string[]> {
+        const applied: string[] = [];
+        let dump: any = await Editor.Message.request('scene', 'query-node', uuid);
+        let index = findCompIndexes(dump, 'cc.UITransform')[0];
+        if (index === undefined) {
+            await Editor.Message.request('scene', 'create-component', { uuid, component: 'cc.UITransform' });
+            dump = await Editor.Message.request('scene', 'query-node', uuid);
+            index = findCompIndexes(dump, 'cc.UITransform')[0];
+            if (index === undefined) throw new Error('Could not add cc.UITransform to the node');
+        }
+        const current = dump.__comps__[index].value || {};
+        if (size && typeof size === 'object') {
+            const now = dumpValue<any>(current.contentSize, { width: 100, height: 100 });
+            await this.setDumpProperty(uuid, `__comps__.${index}.contentSize`, {
+                value: { width: Number(size.width ?? now.width), height: Number(size.height ?? now.height) },
+                type: 'cc.Size'
+            });
+            applied.push('size');
+        }
+        if (anchor && typeof anchor === 'object') {
+            const now = dumpValue<any>(current.anchorPoint, { x: 0.5, y: 0.5 });
+            await this.setDumpProperty(uuid, `__comps__.${index}.anchorPoint`, {
+                value: { x: Number(anchor.x ?? now.x), y: Number(anchor.y ?? now.y) },
+                type: 'cc.Vec2'
+            });
+            applied.push('anchor');
+        }
+        return applied;
     }
 
     private async setNodeProperties(uuid: string, args: any): Promise<ToolResponse> {
-        const { name, active, layer, mobility, position, rotation, scale, customProperties } = args;
-        const updatePromises: Promise<any>[] = [];
+        const { name, active, layer, mobility, position, rotation, scale, size, anchor, customProperties } = args;
         const updates: string[] = [];
         const warnings: string[] = [];
 
         try {
-            // Get node info to determine 2D/3D
-            let is2DNode = false;
-            let nodeInfo: any = null;
-
-            if (position || rotation || scale) {
-                const nodeInfoResponse = await this.getNodeInfo(uuid);
-                if (!nodeInfoResponse.success || !nodeInfoResponse.data) {
-                    return { success: false, error: 'Failed to get node information' };
-                }
-                nodeInfo = nodeInfoResponse.data;
-                is2DNode = this.is2DNode(nodeInfo);
+            // The node must exist: the editor does not raise an error for an unknown UUID
+            const nodeInfoResponse = await this.getNodeInfo(uuid);
+            if (!nodeInfoResponse.success || !nodeInfoResponse.data) {
+                return { success: false, error: nodeInfoResponse.error || `Node not found: ${uuid}` };
             }
+            const nodeInfo: any = nodeInfoResponse.data;
+            const is2DNode = this.is2DNode(nodeInfo);
 
-            // Handle general properties
             if (name !== undefined) {
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'name',
-                        dump: { value: name }
-                    })
-                );
+                await this.setDumpProperty(uuid, 'name', { value: name });
                 updates.push('name');
             }
-
             if (active !== undefined) {
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'active',
-                        dump: { value: active }
-                    })
-                );
+                await this.setDumpProperty(uuid, 'active', { value: Boolean(active) });
                 updates.push('active');
             }
-
             if (layer !== undefined) {
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'layer',
-                        dump: { value: layer }
-                    })
-                );
+                await this.setDumpProperty(uuid, 'layer', { value: layer });
                 updates.push('layer');
             }
-
             if (mobility !== undefined) {
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'mobility',
-                        dump: { value: mobility }
-                    })
-                );
+                await this.setDumpProperty(uuid, 'mobility', { value: mobility });
                 updates.push('mobility');
             }
 
-            // Handle transform properties
-            if (position) {
-                const normalizedPosition = this.normalizeTransformValue(position, 'position', is2DNode);
-                if (normalizedPosition.warning) {
-                    warnings.push(normalizedPosition.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'position',
-                        dump: { value: normalizedPosition.value }
-                    })
-                );
-                updates.push('position');
+            // Transform: axes the caller did not give keep their current value
+            const vectors: Array<['position' | 'rotation' | 'scale', any]> = [['position', position], ['rotation', rotation], ['scale', scale]];
+            for (const [key, value] of vectors) {
+                if (!value || typeof value !== 'object') continue;
+                const normalized = this.normalizeTransformValue(value, key, is2DNode, nodeInfo[key]);
+                if (normalized.warning) warnings.push(normalized.warning);
+                await this.setDumpProperty(uuid, key, { value: normalized.value, type: 'cc.Vec3' });
+                updates.push(key);
             }
 
-            if (rotation) {
-                const normalizedRotation = this.normalizeTransformValue(rotation, 'rotation', is2DNode);
-                if (normalizedRotation.warning) {
-                    warnings.push(normalizedRotation.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'rotation',
-                        dump: { value: normalizedRotation.value }
-                    })
-                );
-                updates.push('rotation');
-            }
-
-            if (scale) {
-                const normalizedScale = this.normalizeTransformValue(scale, 'scale', is2DNode);
-                if (normalizedScale.warning) {
-                    warnings.push(normalizedScale.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'scale',
-                        dump: { value: normalizedScale.value }
-                    })
-                );
-                updates.push('scale');
+            if (size || anchor) {
+                updates.push(...(await this.setUITransform(uuid, size, anchor)));
             }
 
             // Handle custom properties
             if (customProperties && typeof customProperties === 'object') {
                 for (const [property, value] of Object.entries(customProperties)) {
-                    updatePromises.push(
-                        Editor.Message.request('scene', 'set-property', {
-                            uuid: uuid,
-                            path: property,
-                            dump: { value: value as any }
-                        })
-                    );
+                    await this.setDumpProperty(uuid, property, { value: value as any });
                     updates.push(property);
                 }
             }
 
-            if (updatePromises.length === 0) {
+            if (updates.length === 0) {
                 return {
                     success: false,
                     error: 'No properties provided to update'
                 };
             }
 
-            // Execute all updates
-            await Promise.all(updatePromises);
-
-            // Get updated node info for verification
-            const updatedNodeInfo = await this.getNodeInfo(uuid);
+            // Read the node back so the caller sees what the editor actually stored
+            const after = await this.getNodeInfo(uuid);
+            const state: any = after.success && after.data ? after.data : null;
 
             return {
                 success: true,
-                message: `✅ Updated ${updates.length} properties`,
+                message: `✅ Updated ${updates.join(', ')}`,
                 data: {
                     nodeUuid: uuid,
+                    nodeType: is2DNode ? '2D' : '3D',
                     updatedProperties: updates,
+                    node: state ? { name: state.name, active: state.active, position: state.position, rotation: state.rotation, scale: state.scale } : undefined,
                     warnings: warnings.length > 0 ? warnings : undefined
                 }
             };
@@ -1201,216 +1269,115 @@ export class NodeTools implements ToolExecutor {
         } catch (err: any) {
             return {
                 success: false,
-                error: `Failed to set node properties: ${err.message}`
+                error: `Failed to set node properties${updates.length ? ` (applied before the failure: ${updates.join(', ')})` : ''}: ${err.message}`
             };
         }
     }
 
     private async setNodeTransform(args: any): Promise<ToolResponse> {
-        const { uuid, position, rotation, scale } = args;
-        const updatePromises: Promise<any>[] = [];
-        const updates: string[] = [];
-        const warnings: string[] = [];
-
-        try {
-            // Get node info to determine 2D/3D
-            const nodeInfoResponse = await this.getNodeInfo(uuid);
-            if (!nodeInfoResponse.success || !nodeInfoResponse.data) {
-                return { success: false, error: 'Failed to get node information' };
-            }
-
-            const nodeInfo = nodeInfoResponse.data;
-            const is2DNode = this.is2DNode(nodeInfo);
-
-            if (position) {
-                const normalizedPosition = this.normalizeTransformValue(position, 'position', is2DNode);
-                if (normalizedPosition.warning) {
-                    warnings.push(normalizedPosition.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'position',
-                        dump: { value: normalizedPosition.value }
-                    })
-                );
-                updates.push('position');
-            }
-
-            if (rotation) {
-                const normalizedRotation = this.normalizeTransformValue(rotation, 'rotation', is2DNode);
-                if (normalizedRotation.warning) {
-                    warnings.push(normalizedRotation.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'rotation',
-                        dump: { value: normalizedRotation.value }
-                    })
-                );
-                updates.push('rotation');
-            }
-
-            if (scale) {
-                const normalizedScale = this.normalizeTransformValue(scale, 'scale', is2DNode);
-                if (normalizedScale.warning) {
-                    warnings.push(normalizedScale.warning);
-                }
-
-                updatePromises.push(
-                    Editor.Message.request('scene', 'set-property', {
-                        uuid: uuid,
-                        path: 'scale',
-                        dump: { value: normalizedScale.value }
-                    })
-                );
-                updates.push('scale');
-            }
-
-            if (updatePromises.length === 0) {
-                return { success: false, error: 'No transform properties specified' };
-            }
-
-            await Promise.all(updatePromises);
-
-            const response: any = {
-                success: true,
-                message: `✅ Transform updated: ${updates.join(', ')} ${is2DNode ? '(2D)' : '(3D)'}`,
-                data: {
-                    nodeUuid: uuid,
-                    nodeType: is2DNode ? '2D' : '3D',
-                    appliedChanges: updates
-                }
-            };
-
-            if (warnings.length > 0) {
-                response.warning = warnings.join('; ');
-            }
-
-            return response;
-
-        } catch (err: any) {
-            return {
-                success: false,
-                error: `Failed to update transform: ${err.message}`
-            };
+        const { uuid, position, rotation, scale, size, anchor } = args;
+        if (!position && !rotation && !scale && !size && !anchor) {
+            return { success: false, error: 'No transform properties specified' };
         }
+        return await this.setNodeProperties(uuid, { position, rotation, scale, size, anchor });
     }
 
     private is2DNode(nodeInfo: any): boolean {
         const components = nodeInfo.components || [];
-        
-        // Check for 2D components
-        const has2DComponents = components.some((comp: any) => 
-            comp.type && (
-                comp.type.includes('cc.Sprite') ||
-                comp.type.includes('cc.Label') ||
-                comp.type.includes('cc.Button') ||
-                comp.type.includes('cc.Layout') ||
-                comp.type.includes('cc.Widget') ||
-                comp.type.includes('cc.Mask') ||
-                comp.type.includes('cc.Graphics')
-            )
-        );
-        
-        if (has2DComponents) {
-            return true;
-        }
-        
-        // Check for 3D components  
-        const has3DComponents = components.some((comp: any) =>
-            comp.type && (
-                comp.type.includes('cc.MeshRenderer') ||
-                comp.type.includes('cc.Camera') ||
-                comp.type.includes('cc.Light') ||
-                comp.type.includes('cc.DirectionalLight') ||
-                comp.type.includes('cc.PointLight') ||
-                comp.type.includes('cc.SpotLight')
-            )
-        );
-        
-        if (has3DComponents) {
+        const types: string[] = components.map((comp: any) => String(comp.type || ''));
+
+        // A 3D renderer, camera or light decides it, whatever else is on the node
+        const threeD = ['cc.MeshRenderer', 'cc.SkinnedMeshRenderer', 'cc.Camera', 'cc.Light', 'cc.DirectionalLight', 'cc.PointLight', 'cc.SpotLight', 'cc.SphereLight'];
+        if (types.some(type => threeD.includes(type)) && !types.includes('cc.UITransform')) {
             return false;
         }
-        
-        // Default heuristic
-        const position = nodeInfo.position;
-        if (position && Math.abs(position.z) < 0.001) {
-            return true;
-        }
-        
-        return false;
+
+        // UI nodes always carry a UITransform; the other names cover nodes whose UITransform was removed
+        const twoD = ['cc.UITransform', 'cc.Sprite', 'cc.Label', 'cc.RichText', 'cc.Button', 'cc.Layout', 'cc.Widget', 'cc.Mask', 'cc.Graphics', 'cc.Canvas'];
+        return types.some(type => twoD.includes(type));
     }
 
-    private normalizeTransformValue(value: any, type: 'position' | 'rotation' | 'scale', is2D: boolean): { value: any, warning?: string } {
-        const result = { ...value };
+    private normalizeTransformValue(
+        value: any,
+        type: 'position' | 'rotation' | 'scale',
+        is2D: boolean,
+        current?: { x?: number; y?: number; z?: number }
+    ): { value: any, warning?: string } {
+        const fallback = type === 'scale' ? 1 : 0;
+        const pick = (axis: 'x' | 'y' | 'z'): number => {
+            const given = Number(value?.[axis]);
+            if (value?.[axis] !== undefined && value?.[axis] !== null && Number.isFinite(given)) return given;
+            const now = Number(current?.[axis]);
+            return Number.isFinite(now) ? now : fallback;
+        };
+        const result = { x: pick('x'), y: pick('y'), z: pick('z') };
         let warning: string | undefined;
-        
+
         if (is2D) {
-            switch (type) {
-                case 'position':
-                    if (value.z !== undefined && Math.abs(value.z) > 0.001) {
-                        warning = `2D node: z position (${value.z}) ignored, set to 0`;
-                        result.z = 0;
-                    } else if (value.z === undefined) {
-                        result.z = 0;
-                    }
-                    break;
-                    
-                case 'rotation':
-                    if ((value.x !== undefined && Math.abs(value.x) > 0.001) || 
-                        (value.y !== undefined && Math.abs(value.y) > 0.001)) {
-                        warning = `2D node: x,y rotations ignored, only z rotation applied`;
-                        result.x = 0;
-                        result.y = 0;
-                    } else {
-                        result.x = result.x || 0;
-                        result.y = result.y || 0;
-                    }
-                    result.z = result.z || 0;
-                    break;
-                    
-                case 'scale':
-                    if (value.z === undefined) {
-                        result.z = 1;
-                    }
-                    break;
+            if (type === 'position' && value?.z !== undefined && Math.abs(Number(value.z)) > 0.001) {
+                warning = `2D node: z position (${value.z}) ignored, set to 0`;
+                result.z = 0;
             }
-        } else {
-            // 3D node
-            result.x = result.x !== undefined ? result.x : (type === 'scale' ? 1 : 0);
-            result.y = result.y !== undefined ? result.y : (type === 'scale' ? 1 : 0);
-            result.z = result.z !== undefined ? result.z : (type === 'scale' ? 1 : 0);
+            if (type === 'rotation' &&
+                ((value?.x !== undefined && Math.abs(Number(value.x)) > 0.001) || (value?.y !== undefined && Math.abs(Number(value.y)) > 0.001))) {
+                warning = `2D node: x,y rotations ignored, only z rotation applied`;
+                result.x = 0;
+                result.y = 0;
+            }
         }
-        
+
         return { value: result, warning };
     }
 
     private async deleteNode(uuid: string): Promise<ToolResponse> {
         try {
+            const before: any = await Editor.Message.request('scene', 'query-node', uuid);
+            if (!before) {
+                return { success: false, error: `Node not found: ${uuid}` };
+            }
+            const name = dumpValue(before.name, uuid);
             await Editor.Message.request('scene', 'remove-node', { uuid: uuid });
+            const after: any = await Editor.Message.request('scene', 'query-node', uuid).catch(() => null);
+            if (after) {
+                return { success: false, error: `The editor did not delete "${name}" (nodes inside a prefab instance cannot be removed)` };
+            }
             return {
                 success: true,
-                message: '✅ Node deleted'
+                message: `✅ Node deleted: ${name}`,
+                data: { uuid, name }
             };
         } catch (err: any) {
             return { success: false, error: err.message };
         }
     }
 
-    private async moveNode(nodeUuid: string, newParentUuid: string, siblingIndex: number = -1): Promise<ToolResponse> {
+    private async moveNode(nodeUuid: string, newParentUuid: string, siblingIndex: number = -1, keepWorldTransform: boolean = false): Promise<ToolResponse> {
         try {
+            const node: any = await Editor.Message.request('scene', 'query-node', nodeUuid);
+            if (!node) return { success: false, error: `Node not found: ${nodeUuid}` };
+            // The editor silently moves the node to the scene root when the parent does not exist
+            const parent: any = await Editor.Message.request('scene', 'query-node', newParentUuid);
+            if (!parent) return { success: false, error: `New parent not found: ${newParentUuid}` };
+            if (nodeUuid === newParentUuid) return { success: false, error: 'A node cannot be its own parent' };
+
             await Editor.Message.request('scene', 'set-parent', {
                 parent: newParentUuid,
                 uuids: [nodeUuid],
-                keepWorldTransform: false
+                keepWorldTransform: keepWorldTransform === true
             });
+
+            const after: any = await Editor.Message.request('scene', 'query-node', nodeUuid);
+            const actualParent = after?.parent?.value?.uuid || null;
+            if (actualParent !== newParentUuid) {
+                return {
+                    success: false,
+                    error: `The editor did not move "${dumpValue(node.name, nodeUuid)}" under "${dumpValue(parent.name, newParentUuid)}" (a node cannot be moved under its own descendant, or out of a prefab instance)`
+                };
+            }
             return {
                 success: true,
-                message: '✅ Node moved'
+                message: `✅ Node moved under ${dumpValue(parent.name, newParentUuid)}`,
+                data: { nodeUuid, parentUuid: newParentUuid }
             };
         } catch (err: any) {
             return { success: false, error: err.message };
@@ -1419,12 +1386,21 @@ export class NodeTools implements ToolExecutor {
 
     private async duplicateNode(uuid: string, includeChildren: boolean = true): Promise<ToolResponse> {
         try {
-            const result = await Editor.Message.request('scene', 'duplicate-node', uuid);
+            const node: any = await Editor.Message.request('scene', 'query-node', uuid);
+            if (!node) return { success: false, error: `Node not found: ${uuid}` };
+
+            // duplicate-node resolves with the list of new UUIDs
+            const result: any = await Editor.Message.request('scene', 'duplicate-node', uuid);
+            const newUuid = Array.isArray(result) ? result[0] : (typeof result === 'string' ? result : result?.uuid);
+            if (!newUuid) {
+                return { success: false, error: 'The editor did not duplicate the node' };
+            }
             return {
                 success: true,
+                message: `✅ Node duplicated: ${dumpValue(node.name, uuid)}`,
                 data: {
-                    newUuid: result.uuid,
-                    message: '✅ Node duplicated'
+                    newUuid,
+                    sourceUuid: uuid
                 }
             };
         } catch (err: any) {
