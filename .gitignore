@@ -77,6 +77,9 @@ test-*.js
 test-*.ts
 debug-*.js
 comprehensive-test.js
+# ...but this extension's own test suite is kept
+!test/*.test.js
+!scripts/test-hub-e2e.js
 source/test/
 dist/test/
 source/examples/
