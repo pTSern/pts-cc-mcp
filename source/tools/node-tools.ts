@@ -2,7 +2,7 @@ import { ToolDefinition, ToolResponse, ToolExecutor, NodeInfo } from '../types';
 import { ComponentTools } from './component-tools';
 import { EXTENSION_NAME, SCENE_SCRIPT_TARGET } from '../constants';
 import { HeadlessEditTools } from './headless-edit-tools';
-import { compEnabledOf, compTypeOf, dumpValue, findCompIndexes } from '../utils/dump-utils';
+import { compEnabledOf, compTypeOf, dumpValue, findCompIndexes, walkNodeTree } from '../utils/dump-utils';
 
 declare const Editor: any;
 
@@ -371,7 +371,6 @@ export class NodeTools implements ToolExecutor {
     }
 
     async execute(toolName: string, args: any): Promise<ToolResponse> {
-        console.log(`[NodeTools] Executing ${toolName} with args:`, args);
         
         try {
             const hasTargetFile = Boolean(args?.targetFile || args?.scenePath || args?.prefabPath || args?.file);
@@ -794,10 +793,8 @@ export class NodeTools implements ToolExecutor {
                     const sceneInfo = await Editor.Message.request('scene', 'query-node-tree');
                     if (sceneInfo && typeof sceneInfo === 'object' && !Array.isArray(sceneInfo) && Object.prototype.hasOwnProperty.call(sceneInfo, 'uuid')) {
                         targetParentUuid = (sceneInfo as any).uuid;
-                        console.log(`No parent specified, using scene root: ${targetParentUuid}`);
                     } else if (Array.isArray(sceneInfo) && sceneInfo.length > 0 && sceneInfo[0].uuid) {
                         targetParentUuid = sceneInfo[0].uuid;
-                        console.log(`No parent specified, using scene root: ${targetParentUuid}`);
                     } else {
                         const currentScene = await Editor.Message.request('scene', 'query-current-scene');
                         if (currentScene && currentScene.uuid) {
@@ -816,7 +813,6 @@ export class NodeTools implements ToolExecutor {
                     const assetInfo = await Editor.Message.request('asset-db', 'query-asset-info', args.assetPath);
                     if (assetInfo && assetInfo.uuid) {
                         finalAssetUuid = assetInfo.uuid;
-                        console.log(`Asset path '${args.assetPath}' resolved to UUID: ${finalAssetUuid}`);
                     } else {
                         return {
                             success: false,
@@ -857,7 +853,6 @@ export class NodeTools implements ToolExecutor {
                 createNodeOptions.keepWorldTransform = true;
             }
 
-            console.log('Creating node with options:', createNodeOptions);
 
             // Create node
             const nodeUuid = await Editor.Message.request('scene', 'create-node', createNodeOptions);
@@ -891,7 +886,6 @@ export class NodeTools implements ToolExecutor {
                                 componentType: componentType
                             });
                             if (result.success) {
-                                console.log(`Component ${componentType} added successfully`);
                             } else {
                                 console.warn(`Failed to add component ${componentType}:`, result.error);
                             }
@@ -1005,15 +999,8 @@ export class NodeTools implements ToolExecutor {
     private async walkSceneTree(visit: (node: any, nodePath: string, parent: any | null) => void): Promise<any | null> {
         const tree: any = await Editor.Message.request('scene', 'query-node-tree');
         if (!tree) return null;
-        const walk = (node: any, parentPath: string, parent: any | null, isRoot: boolean) => {
-            // The root (scene, or prefab root wrapper) is not part of node paths
-            const nodePath = isRoot ? '' : (parentPath ? `${parentPath}/${node.name}` : node.name);
-            if (!isRoot) visit(node, nodePath, parent);
-            for (const child of node.children || []) {
-                walk(child, nodePath, node, false);
-            }
-        };
-        walk(tree, '', null, true);
+        // The scene root and the prefab-mode wrapper are not part of node paths
+        walkNodeTree(tree, visit);
         return tree;
     }
 
@@ -1351,6 +1338,29 @@ export class NodeTools implements ToolExecutor {
         }
     }
 
+    /**
+     * Is `candidateUuid` the node `rootUuid` itself or one of its descendants?
+     * Answers true when the tree cannot be read: callers use this to refuse an operation, and refusing is the safe side.
+     */
+    private async isInsideSubtree(rootUuid: string, candidateUuid: string): Promise<boolean> {
+        if (rootUuid === candidateUuid) return true;
+        try {
+            const parentOf = new Map<string, string | null>();
+            const tree = await this.walkSceneTree((node, _nodePath, parent) => {
+                parentOf.set(node.uuid, parent ? parent.uuid : null);
+            });
+            if (!tree) return true;
+            let cursor: string | null | undefined = candidateUuid;
+            for (let guard = 0; cursor && guard < 100000; guard++) {
+                if (cursor === rootUuid) return true;
+                cursor = parentOf.get(cursor);
+            }
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
     private async moveNode(nodeUuid: string, newParentUuid: string, siblingIndex: number = -1, keepWorldTransform: boolean = false): Promise<ToolResponse> {
         try {
             const node: any = await Editor.Message.request('scene', 'query-node', nodeUuid);
@@ -1359,6 +1369,14 @@ export class NodeTools implements ToolExecutor {
             const parent: any = await Editor.Message.request('scene', 'query-node', newParentUuid);
             if (!parent) return { success: false, error: `New parent not found: ${newParentUuid}` };
             if (nodeUuid === newParentUuid) return { success: false, error: 'A node cannot be its own parent' };
+            // The editor does NOT refuse a parent that lives inside the node being moved: the scene process
+            // builds the cycle and then loops forever. This must be caught here.
+            if (await this.isInsideSubtree(nodeUuid, newParentUuid)) {
+                return {
+                    success: false,
+                    error: `Cannot move "${dumpValue(node.name, nodeUuid)}" under "${dumpValue(parent.name, newParentUuid)}": the new parent is inside the node being moved`
+                };
+            }
 
             await Editor.Message.request('scene', 'set-parent', {
                 parent: newParentUuid,
@@ -1666,6 +1684,13 @@ export class NodeTools implements ToolExecutor {
         const inputUuids = Array.isArray(uuids) ? trimmedUuids : trimmedUuids[0];
 
         try {
+            // After a cut, pasting moves the nodes: a target inside one of them would build a cycle the editor
+            // does not survive (see moveNode). Copies do not need this, but the clipboard mode is not visible here.
+            for (const uuid of trimmedUuids) {
+                if (await this.isInsideSubtree(uuid, trimmedTarget)) {
+                    return { success: false, error: `Cannot paste into ${trimmedTarget}: it is the node being pasted, or inside it` };
+                }
+            }
             const result: string | string[] = await Editor.Message.request('scene', 'paste-node', {
                 target: trimmedTarget,
                 uuids: inputUuids,
@@ -1985,9 +2010,7 @@ export class NodeTools implements ToolExecutor {
                 let scriptUuid: string | null = null;
                 try {
                     scriptUuid = await Editor.Message.request('asset-db', 'query-uuid', scriptPath);
-                    console.log(`[DEBUG] Script UUID for duplicate check: ${scriptUuid}`);
                 } catch (e) {
-                    console.log(`[DEBUG] Could not get script UUID for duplicate check: ${e}`);
                 }
 
                 // Look for existing script in multiple ways:
@@ -1995,20 +2018,16 @@ export class NodeTools implements ToolExecutor {
                 // 2. By checking if component has __scriptAsset UUID pointing to our script
                 // 3. By checking non-cc.* components that might be our script
                 const existingScript = allComponentsInfo.data.components.find((comp: any) => {
-                    console.log(`[DEBUG] Checking component type: ${comp.type}`);
 
                     // Method 1: Direct name match
                     if (comp.type === scriptName) {
-                        console.log(`[DEBUG] Found exact script name match: ${comp.type}`);
                         return true;
                     }
 
                     // Method 2: Check __scriptAsset UUID if available
                     if (comp.properties && comp.properties.__scriptAsset && comp.properties.__scriptAsset.value) {
                         const scriptAssetUuid = comp.properties.__scriptAsset.value.uuid;
-                        console.log(`[DEBUG] Checking __scriptAsset UUID: ${scriptAssetUuid} vs ${scriptUuid}`);
                         if (scriptAssetUuid === scriptUuid) {
-                            console.log(`[DEBUG] Found script by __scriptAsset UUID match!`);
                             return true;
                         }
                     }
@@ -2016,9 +2035,7 @@ export class NodeTools implements ToolExecutor {
                     // Method 3: Check by component name containing our script name
                     if (comp.properties && comp.properties.name && comp.properties.name.value) {
                         const componentName = comp.properties.name.value;
-                        console.log(`[DEBUG] Checking component name: ${componentName}`);
                         if (componentName.includes(`<${scriptName}>`)) {
-                            console.log(`[DEBUG] Found script by component name match: ${componentName}`);
                             return true;
                         }
                     }
@@ -2027,7 +2044,6 @@ export class NodeTools implements ToolExecutor {
                 });
 
                 if (existingScript) {
-                    console.log(`[DEBUG] Script already exists, component details:`, existingScript);
                     return {
                         success: true,
                         message: `✅ Script '${scriptName}' already exists on node`,
@@ -2046,12 +2062,10 @@ export class NodeTools implements ToolExecutor {
             // The create-component API expects the script class name (from @ccclass), not file UUID
             // We use the extracted scriptName which matches the @ccclass name
             try {
-                console.log(`[DEBUG] Attempting to create component with nodeUuid: ${nodeUuid}, scriptName: ${scriptName}`);
                 const createResult = await Editor.Message.request('scene', 'create-component', {
                     uuid: nodeUuid,
                     component: scriptName
                 });
-                console.log(`[DEBUG] Create component result:`, createResult);
             } catch (createError) {
                 console.error(`[DEBUG] Create component failed:`, createError);
                 return { success: false, error: `Failed to create component: ${createError}` };
@@ -2073,9 +2087,6 @@ export class NodeTools implements ToolExecutor {
                 const afterComponents = verifyComponentsInfo.data.components.map((c: any) => c.type);
                 const newComponents = afterComponents.filter((type: string) => !beforeComponents.includes(type));
 
-                console.log(`[DEBUG] Components before: ${beforeComponents.join(', ')}`);
-                console.log(`[DEBUG] Components after: ${afterComponents.join(', ')}`);
-                console.log(`[DEBUG] New components: ${newComponents.join(', ')}`);
 
                 // Look for the script either by name match or as a new non-cc.* component
                 const addedScript = verifyComponentsInfo.data.components.find((comp: any) =>

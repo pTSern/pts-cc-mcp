@@ -113,7 +113,10 @@ export class AnimgraphTools implements ToolExecutor {
                 if (info && info.file && fs.existsSync(info.file)) {
                     return info.file;
                 }
-            } catch {}
+            } catch (err: unknown) {
+                // Not fatal: the path is resolved on disk below, and callers report "file not found" when that fails too.
+                console.warn(`[AnimgraphTools] asset-db lookup of "${assetPath}" failed, resolving on disk instead:`, err instanceof Error ? err.message : err);
+            }
         }
 
         // 2. Relative or direct filesystem path
@@ -151,15 +154,87 @@ export class AnimgraphTools implements ToolExecutor {
         return { filePath, data };
     }
 
-    private async saveGraphJson(filePath: string, assetPath: string, data: any[]): Promise<void> {
-        fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-        if (typeof Editor !== 'undefined' && Editor.Message) {
-            try {
-                await Editor.Message.request('asset-db', 'refresh', assetPath);
-            } catch (err) {
-                console.warn('[AnimgraphTools] asset-db refresh warning:', err);
-            }
+    /**
+     * Writes the graph, reads it back, then asks asset-db to reimport this one asset.
+     * The message is `refresh-asset` with the asset URL; `refresh` (no argument) restarts the whole asset-db worker.
+     * A failed reimport does not undo the write, so it is returned as a warning for the caller to report.
+     */
+    private async saveGraphJson(filePath: string, assetPath: string, data: any[]): Promise<{ refreshed: boolean; url: string | null; warning?: string }> {
+        const content = JSON.stringify(data, null, 2);
+        fs.writeFileSync(filePath, content, 'utf8');
+        if (fs.readFileSync(filePath, 'utf8') !== content) {
+            throw new Error(`"${filePath}" does not hold the saved graph when read back`);
         }
+
+        if (typeof Editor === 'undefined' || !Editor.Message) {
+            return {
+                refreshed: false,
+                url: null,
+                warning: 'Editor unavailable: the file was written and is reimported when the editor next refreshes assets.'
+            };
+        }
+
+        let url: string | null = typeof assetPath === 'string' && assetPath.startsWith('db://') ? assetPath : null;
+        try {
+            if (!url) {
+                url = (await Editor.Message.request('asset-db', 'query-url', filePath)) || null;
+            }
+            if (!url) {
+                return {
+                    refreshed: false,
+                    url: null,
+                    warning: `The file was written, but "${filePath}" is not inside an asset database, so it was not reimported.`
+                };
+            }
+            await Editor.Message.request('asset-db', 'refresh-asset', url);
+            return { refreshed: true, url };
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return {
+                refreshed: false,
+                url,
+                warning: `The file was written, but asset-db refresh-asset failed for ${url || filePath}: ${msg}`
+            };
+        }
+    }
+
+    /**
+     * Finds the state that owns StateMachineComponents.
+     * In engine 3.8.8 `_components` is serialized by cc.animation.InteractiveState; its concrete classes are
+     * "cc.animation.Motion" (class MotionState) and "cc.animation.SubStateMachine". Entry / Exit / Any are plain
+     * "cc.animation.State" objects and have no `_components`, so components written to them are never loaded.
+     */
+    private findComponentState(data: any[], stateName: string): { state: any; warning?: string } | { error: string } {
+        const componentStateTypes = ['cc.animation.Motion', 'cc.animation.SubStateMachine'];
+        const isComponentState = (el: any): boolean => !!el && componentStateTypes.includes(el.__type__);
+
+        const matches: number[] = [];
+        data.forEach((el, index) => {
+            if (isComponentState(el) && el.name === stateName) matches.push(index);
+        });
+
+        if (matches.length === 0) {
+            const other = data.find(el => el && el.name === stateName && typeof el.__type__ === 'string' && /^cc\.animation\.\w*State$/.test(el.__type__));
+            if (other) {
+                return {
+                    error: `State "${stateName}" is a ${other.__type__}, which cannot own components. Only motion states (cc.animation.Motion) and sub state machines (cc.animation.SubStateMachine) can.`
+                };
+            }
+            const available = data.filter(isComponentState).map(el => el.name);
+            return { error: `State "${stateName}" not found in animation graph. States that can own components: ${JSON.stringify(available)}` };
+        }
+
+        const result: { state: any; warning?: string } = { state: data[matches[0]] };
+        if (matches.length > 1) {
+            result.warning = `${matches.length} states are named "${stateName}" (object indexes ${matches.join(', ')}); the first one was used.`;
+        }
+        return result;
+    }
+
+    /** Joins the warnings of one operation into the single `warning` field of a response. */
+    private joinWarnings(...warnings: Array<string | undefined>): string | undefined {
+        const list = warnings.filter((w): w is string => typeof w === 'string' && w.length > 0);
+        return list.length > 0 ? list.join(' ') : undefined;
     }
 
     private async inspectGraph(animgraphPath: string): Promise<ToolResponse> {
@@ -287,10 +362,11 @@ export class AnimgraphTools implements ToolExecutor {
             const { filePath, data } = await this.readGraphJson(animgraphPath);
 
             // Locate target state
-            const stateObj = data.find(el => (el.__type__ === 'cc.animation.State' || el.__type__ === 'cc.animation.MotionState') && el.name === stateName);
-            if (!stateObj) {
-                return { success: false, error: `State "${stateName}" not found in animation graph` };
+            const found = this.findComponentState(data, stateName);
+            if ('error' in found) {
+                return { success: false, error: found.error };
             }
+            const stateObj = found.state;
 
             // Create new component entry
             const newComponent = {
@@ -306,18 +382,24 @@ export class AnimgraphTools implements ToolExecutor {
             }
             stateObj._components.push({ __id__: newIndex });
 
-            await this.saveGraphJson(filePath, animgraphPath, data);
+            const saved = await this.saveGraphJson(filePath, animgraphPath, data);
 
-            return {
+            const response: ToolResponse = {
                 success: true,
-                message: `Added component "${componentType}" to state "${stateName}" at index ${newIndex}`,
+                message: `Added component "${componentType}" to state "${stateName}" (${stateObj.__type__}) at index ${newIndex}`,
                 data: {
                     stateName,
+                    stateType: stateObj.__type__,
                     componentType,
                     componentId: newIndex,
-                    properties: newComponent
+                    properties: newComponent,
+                    reimported: saved.refreshed,
+                    url: saved.url
                 }
             };
+            const warning = this.joinWarnings(found.warning, saved.warning);
+            if (warning) response.warning = warning;
+            return response;
         } catch (err: any) {
             return {
                 success: false,
@@ -332,10 +414,11 @@ export class AnimgraphTools implements ToolExecutor {
 
             const { filePath, data } = await this.readGraphJson(animgraphPath);
 
-            const stateObj = data.find(el => (el.__type__ === 'cc.animation.State' || el.__type__ === 'cc.animation.MotionState') && el.name === stateName);
-            if (!stateObj) {
-                return { success: false, error: `State "${stateName}" not found in animation graph` };
+            const found = this.findComponentState(data, stateName);
+            if ('error' in found) {
+                return { success: false, error: found.error };
             }
+            const stateObj = found.state;
 
             if (!Array.isArray(stateObj._components) || stateObj._components.length === 0) {
                 return { success: false, error: `State "${stateName}" has no components attached` };
@@ -366,17 +449,23 @@ export class AnimgraphTools implements ToolExecutor {
             // Apply updates
             Object.assign(data[targetCompId], properties);
 
-            await this.saveGraphJson(filePath, animgraphPath, data);
+            const saved = await this.saveGraphJson(filePath, animgraphPath, data);
 
-            return {
+            const response: ToolResponse = {
                 success: true,
                 message: `Updated component on state "${stateName}"`,
                 data: {
                     stateName,
+                    stateType: stateObj.__type__,
                     componentId: targetCompId,
-                    component: data[targetCompId]
+                    component: data[targetCompId],
+                    reimported: saved.refreshed,
+                    url: saved.url
                 }
             };
+            const warning = this.joinWarnings(found.warning, saved.warning);
+            if (warning) response.warning = warning;
+            return response;
         } catch (err: any) {
             return {
                 success: false,
@@ -391,10 +480,11 @@ export class AnimgraphTools implements ToolExecutor {
 
             const { filePath, data } = await this.readGraphJson(animgraphPath);
 
-            const stateObj = data.find(el => (el.__type__ === 'cc.animation.State' || el.__type__ === 'cc.animation.MotionState') && el.name === stateName);
-            if (!stateObj) {
-                return { success: false, error: `State "${stateName}" not found in animation graph` };
+            const found = this.findComponentState(data, stateName);
+            if ('error' in found) {
+                return { success: false, error: found.error };
             }
+            const stateObj = found.state;
 
             if (!Array.isArray(stateObj._components) || stateObj._components.length === 0) {
                 return { success: false, error: `State "${stateName}" has no components to remove` };
@@ -418,16 +508,22 @@ export class AnimgraphTools implements ToolExecutor {
             }
 
             const removedRef = stateObj._components.splice(removeIdx, 1)[0];
-            await this.saveGraphJson(filePath, animgraphPath, data);
+            const saved = await this.saveGraphJson(filePath, animgraphPath, data);
 
-            return {
+            const response: ToolResponse = {
                 success: true,
                 message: `Removed component from state "${stateName}" at index ${removeIdx}`,
                 data: {
                     stateName,
-                    removedComponentId: removedRef.__id__
+                    stateType: stateObj.__type__,
+                    removedComponentId: removedRef.__id__,
+                    reimported: saved.refreshed,
+                    url: saved.url
                 }
             };
+            const warning = this.joinWarnings(found.warning, saved.warning);
+            if (warning) response.warning = warning;
+            return response;
         } catch (err: any) {
             return {
                 success: false,
@@ -452,20 +548,25 @@ export class AnimgraphTools implements ToolExecutor {
                 }
             }
 
+            let saved: { refreshed: boolean; url: string | null; warning?: string } | null = null;
             if (replacedCount > 0) {
-                await this.saveGraphJson(filePath, animgraphPath, data);
+                saved = await this.saveGraphJson(filePath, animgraphPath, data);
             }
 
-            return {
+            const response: ToolResponse = {
                 success: true,
                 message: `Replaced ${replacedCount} occurrence(s) of "${fromType}" with "${toType}"`,
                 data: {
                     animgraphPath,
                     fromType,
                     toType,
-                    replacedCount
+                    replacedCount,
+                    reimported: saved ? saved.refreshed : false,
+                    url: saved ? saved.url : null
                 }
             };
+            if (saved?.warning) response.warning = saved.warning;
+            return response;
         } catch (err: any) {
             return {
                 success: false,

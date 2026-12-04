@@ -120,6 +120,11 @@ export class PtsAssetTools implements ToolExecutor {
                             type: 'boolean',
                             default: false,
                             description: 'Simulate create / update / verify without writing files to disk'
+                        },
+                        all: {
+                            type: 'boolean',
+                            default: false,
+                            description: 'For verify only: verify and rewrite EVERY .pts file of the project (pts-asset "fix-all-pts-assets"). It runs only when all is exactly true and no target is given; without it verify needs targetFile / url / uuid, and a target that cannot be resolved is an error. Not available with dryRun.'
                         }
                     },
                     required: ['action']
@@ -725,11 +730,29 @@ export class PtsAssetTools implements ToolExecutor {
                         return { success: false, error: `Target .pts file not found for register: ${args?.targetFile || args?.url || args?.uuid || ''}` };
                     }
 
-                    let ptsData: any = {};
+                    // register rewrites the file as { __type__, __value__ }. Content that cannot be read as that
+                    // shape is never replaced by an empty value: it is an error and the file stays as it is.
+                    const oldRaw = fs.readFileSync(target.file, 'utf8');
+                    let ptsData: any;
                     try {
-                        ptsData = JSON.parse(fs.readFileSync(target.file, 'utf8'));
-                    } catch {
-                        ptsData = {};
+                        ptsData = JSON.parse(oldRaw);
+                    } catch (parseErr: any) {
+                        return {
+                            success: false,
+                            error: `Cannot register ${target.url}: the file is not valid JSON (${parseErr?.message || parseErr}). The file was left untouched. Fix its content, or recreate it with action="create" and overwrite=true.`
+                        };
+                    }
+                    if (!ptsData || typeof ptsData !== 'object' || Array.isArray(ptsData)) {
+                        return {
+                            success: false,
+                            error: `Cannot register ${target.url}: expected a JSON object { "__type__", "__value__" }, found ${Array.isArray(ptsData) ? 'an array' : JSON.stringify(ptsData)}. The file was left untouched.`
+                        };
+                    }
+                    if (ptsData.__value__ !== undefined && ptsData.__value__ !== null && (typeof ptsData.__value__ !== 'object' || Array.isArray(ptsData.__value__))) {
+                        return {
+                            success: false,
+                            error: `Cannot register ${target.url}: "__value__" is not an object, so registering would replace it with an empty value. The file was left untouched.`
+                        };
                     }
 
                     const className = args?.className || args?.type || ptsData?.__type__;
@@ -755,9 +778,12 @@ export class PtsAssetTools implements ToolExecutor {
 
                     const normalizedPts = { __type__: className, __value__: valueObj };
                     const newContent = JSON.stringify(normalizedPts, null, 4);
-                    const oldRaw = fs.readFileSync(target.file, 'utf8');
-                    if (newContent.trim() !== oldRaw.trim()) {
+                    const contentChanged = newContent.trim() !== oldRaw.trim();
+                    if (contentChanged) {
                         fs.writeFileSync(target.file, newContent, 'utf8');
+                        if (fs.readFileSync(target.file, 'utf8') !== newContent) {
+                            return { success: false, error: `Writing ${target.url} failed: the file does not hold the registered content when read back.` };
+                        }
                     }
 
                     const depends = this.extractDependencies(normalizedPts);
@@ -776,19 +802,30 @@ export class PtsAssetTools implements ToolExecutor {
                     });
 
                     const refreshedMeta = this.readMetaFromDisk(target.file);
-                    return {
-                        success: true,
-                        data: {
-                            registered: true,
-                            url: target.url,
-                            file: target.file,
-                            uuid: extSync.result?.uuid || refreshedMeta?.uuid || target.uuid || '',
-                            __type__: className,
-                            depends,
-                            removedKeys,
-                            inspectorSync: extSync
-                        }
+                    const registerData = {
+                        registered: true,
+                        changed: contentChanged,
+                        url: target.url,
+                        file: target.file,
+                        uuid: extSync.result?.uuid || refreshedMeta?.uuid || target.uuid || '',
+                        __type__: className,
+                        depends,
+                        removedKeys,
+                        inspectorSync: extSync
                     };
+                    // pts-asset `register-pts-asset` answers { ok: false, error } when it could not register the asset
+                    if (extSync.notified && extSync.result && extSync.result.ok === false) {
+                        return {
+                            success: false,
+                            error: `${target.url} ${contentChanged ? 'was rewritten on disk' : 'was left as it is on disk'}, but the pts-asset extension failed to register it: ${extSync.result.error || 'unknown error'}`,
+                            data: { ...registerData, registered: false }
+                        };
+                    }
+                    const registerResponse: ToolResponse = { success: true, data: registerData };
+                    if (!extSync.notified) {
+                        registerResponse.warning = `The pts-asset extension was not notified (${extSync.via}): the .pts file and its meta were updated on disk only.`;
+                    }
+                    return registerResponse;
                 }
 
                 case 'update': {
@@ -919,7 +956,37 @@ export class PtsAssetTools implements ToolExecutor {
 
                 case 'verify': {
                     const fixer = this.loadPtsFixer();
-                    const target = await this.resolveTarget(args);
+
+                    // "Verify everything" rewrites .pts files across the whole project, so it runs only on an
+                    // explicit all: true. A target that was given but cannot be resolved (mistyped UUID, bare
+                    // name) is an error; it never falls through to the project-wide fix.
+                    const givenTarget = args?.targetFile || args?.url || args?.uuid || '';
+                    const hasTargetArgs = Boolean(givenTarget || args?.folder || args?.name);
+                    const verifyAll = args?.all === true;
+
+                    if (verifyAll && hasTargetArgs) {
+                        return {
+                            success: false,
+                            error: 'verify: pass either a target (targetFile / url / uuid) or all: true, not both. Nothing was changed.'
+                        };
+                    }
+                    if (!verifyAll && !hasTargetArgs) {
+                        return {
+                            success: false,
+                            error: 'verify needs a target: targetFile / url / uuid of one .pts asset. To verify and rewrite every .pts file of the project, pass all: true explicitly. Nothing was changed.'
+                        };
+                    }
+
+                    const target = verifyAll ? null : await this.resolveTarget(args);
+                    if (!verifyAll && !target) {
+                        const described = givenTarget
+                            ? `"${givenTarget}"`
+                            : `folder=${JSON.stringify(args?.folder || '')} name=${JSON.stringify(args?.name || '')}`;
+                        return {
+                            success: false,
+                            error: `verify: could not resolve the target ${described} to a .pts asset (unknown UUID, or a bare name instead of a path such as "db://assets/configs/Test.pts"). Nothing was changed.`
+                        };
+                    }
 
                     if (target) {
                         if (!fs.existsSync(target.file)) {
@@ -970,13 +1037,32 @@ export class PtsAssetTools implements ToolExecutor {
                         };
                     }
 
-                    // Batch verify all .pts files via pts-asset extension IPC
-                    if (typeof Editor !== 'undefined' && Editor?.Message?.request && !args?.dryRun) {
-                        const report = await Editor.Message.request('pts-asset', 'fix-all-pts-assets');
-                        await this.notifyPtsAssetExtension('refresh', {});
-                        return { success: true, data: report };
+                    // Only reached with all: true. Batch verify all .pts files via pts-asset extension IPC.
+                    if (args?.dryRun) {
+                        return {
+                            success: false,
+                            error: 'verify with all: true cannot be a dryRun: the pts-asset "fix-all-pts-assets" message always writes. Use dryRun with a single targetFile / url / uuid. Nothing was changed.'
+                        };
                     }
-                    return { success: false, error: 'Provide targetFile/url/uuid for dryRun or offline verify.' };
+                    if (typeof Editor === 'undefined' || !Editor?.Message?.request) {
+                        return {
+                            success: false,
+                            error: 'verify with all: true needs the running editor (pts-asset "fix-all-pts-assets"). Nothing was changed.'
+                        };
+                    }
+                    const report = await Editor.Message.request('pts-asset', 'fix-all-pts-assets');
+                    if (!report || typeof report !== 'object') {
+                        return {
+                            success: false,
+                            error: `pts-asset "fix-all-pts-assets" returned no report (${JSON.stringify(report)}); it is unknown which .pts files were changed.`
+                        };
+                    }
+                    const refreshSync = await this.notifyPtsAssetExtension('refresh', {});
+                    return {
+                        success: true,
+                        message: `Verified all .pts files of the project: ${report.changedCount ?? '?'} of ${report.totalPts ?? '?'} rewritten`,
+                        data: { all: true, ...report, inspectorSync: refreshSync }
+                    };
                 }
 
                 case 'delete': {

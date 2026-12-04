@@ -39,12 +39,26 @@ function findNodeByUuid(uuid: string): any {
     return null;
 }
 
+/** Is this the hidden node the editor wraps a prefab in while it is being edited? */
+function isPathTransparent(node: any): boolean {
+    const hidden = engine().CCObject.Flags.HideInHierarchy;
+    return Boolean(node) && (Boolean(node._objFlags & hidden) || node.name === 'should_hide_in_hierarchy');
+}
+
+/** The children a path can name: what the hierarchy panel shows (a hidden wrapper is looked through). */
+function pathChildren(node: any): any[] {
+    const out: any[] = [];
+    for (const child of node.children || []) {
+        if (isPathTransparent(child)) out.push(...pathChildren(child));
+        else out.push(child);
+    }
+    return out;
+}
+
 function findNodeByPath(nodePath: string): any {
-    const cc = engine();
-    const hidden = cc.CCObject.Flags.HideInHierarchy;
     let current = activeScene();
     for (const name of String(nodePath).split('/').filter(Boolean)) {
-        const next = (current.children || []).find((child: any) => child.name === name && !(child._objFlags & hidden));
+        const next = pathChildren(current).find((child: any) => child.name === name);
         if (!next) return null;
         current = next;
     }
@@ -63,7 +77,7 @@ function pathOf(node: any): string {
     const names: string[] = [];
     let current = node;
     while (current && !(current instanceof cc.Scene)) {
-        names.unshift(current.name);
+        if (!isPathTransparent(current)) names.unshift(current.name);
         current = current.parent;
     }
     return names.join('/');

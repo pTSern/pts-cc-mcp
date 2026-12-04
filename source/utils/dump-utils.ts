@@ -62,3 +62,24 @@ export function dumpValue<T = any>(field: any, fallback: T): T {
     }
     return field === undefined || field === null ? fallback : (field as T);
 }
+
+/** In prefab-edit mode the editor puts the prefab under this hidden node; the hierarchy panel does not show it. */
+export const PREFAB_WRAPPER_NAME = 'should_hide_in_hierarchy';
+
+/**
+ * Walk the answer of `scene` -> `query-node-tree`.
+ * Node paths are the ones the hierarchy panel shows: the scene root and the prefab-mode wrapper are not part
+ * of a path and are not visited. `parent` is the real parent node (the root or the wrapper for top-level nodes).
+ */
+export function walkNodeTree(tree: any, visit: (node: any, nodePath: string, parent: any | null) => void): void {
+    if (!tree) return;
+    const walk = (node: any, parentPath: string, parent: any | null, transparent: boolean, depth: number) => {
+        const nodePath = transparent ? parentPath : (parentPath ? `${parentPath}/${node.name}` : node.name);
+        if (!transparent) visit(node, nodePath, parent);
+        for (const child of node.children || []) {
+            const isWrapper = depth === 0 && child.name === PREFAB_WRAPPER_NAME;
+            walk(child, nodePath, node, isWrapper, depth + 1);
+        }
+    };
+    walk(tree, '', null, true, 0);
+}

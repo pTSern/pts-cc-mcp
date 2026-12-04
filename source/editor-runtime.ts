@@ -302,7 +302,7 @@ export class EditorToolRuntime {
             return await this.dispatchToolCallInternal(toolName, args);
         }
 
-        return await runWithMcpToolCallContext(headers, async () => {
+        return await this.runInTurn(toolName, () => runWithMcpToolCallContext(headers, async () => {
             try {
                 return await this.dispatchToolCallInternal(toolName, args);
             } finally {
@@ -312,7 +312,49 @@ export class EditorToolRuntime {
                     console.error('[EditorToolRuntime] Tool finalization failed:', finErr);
                 }
             }
-        });
+        }));
+    }
+
+    /** Tools that never touch the scene or the asset database: they may run beside anything else. */
+    private static readonly UNQUEUED_TOOLS = new Set(['browser_manage', 'knowledge_query']);
+    /**
+     * A call that has not answered after this long is answered with an error and gives its turn away.
+     * Just under the Hub's own 120 s limit, so the client reads this message instead of a bare timeout.
+     */
+    private static readonly TURN_LIMIT_MS = 110_000;
+    private turnQueue: Promise<void> = Promise.resolve();
+
+    /**
+     * One editor call at a time, in the order the calls arrived.
+     * An AI client often sends several calls together; run side by side they interleave inside the editor
+     * ("enter prefab, edit, save, exit" mixed with another edit). Calls made from inside a call (batch steps)
+     * do not come through here, so they cannot wait on their own caller.
+     */
+    private runInTurn<T>(toolName: string, run: () => Promise<T>): Promise<T> {
+        if (EditorToolRuntime.UNQUEUED_TOOLS.has(toolName)) {
+            return run();
+        }
+        const previous = this.turnQueue;
+        let endTurn: () => void = () => undefined;
+        const turn = new Promise<void>(resolve => { endTurn = resolve; });
+        this.turnQueue = previous.then(() => turn);
+        return previous.then(() => new Promise<T>((resolve, reject) => {
+            let settled = false;
+            const finish = (action: () => void) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(limit);
+                endTurn();
+                action();
+            };
+            // A frozen scene process never answers: say so, and let the next call have its turn
+            const limit = setTimeout(() => finish(() => resolve({
+                success: false,
+                error: `${toolName} got no answer from the editor within ${Math.round(EditorToolRuntime.TURN_LIMIT_MS / 1000)} s. `
+                    + 'The scene process may be busy or frozen; if the scene view does not respond, reload the editor (Developer > Reload).'
+            } as any)), EditorToolRuntime.TURN_LIMIT_MS);
+            run().then(value => finish(() => resolve(value)), err => finish(() => reject(err)));
+        }));
     }
 
     private async dispatchToolCallInternal(toolName: string, args: any): Promise<any> {

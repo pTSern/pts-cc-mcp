@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { walkNodeTree } from '../utils/dump-utils';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ToolDefinition, ToolResponse, ToolExecutor } from '../types';
@@ -14,13 +15,204 @@ export interface SceneSnapshot {
     tag: string;
     timestamp: number;
     nodeCount: number;
+    /** Nodes whose active / position / rotation / scale / UITransform size were read with `query-node`. */
+    transformNodeCount: number;
+    /** True when the scene had more nodes than `maxNodes`; the remaining nodes are tracked by hierarchy only. */
+    truncated: boolean;
+    maxNodes: number;
     hash: string;
     nodes: Record<string, any>;
 }
 
+/** Per-node state read from a `scene` -> `query-node` dump. */
+interface NodeTransformState {
+    active: boolean;
+    position: { x: number; y: number; z: number };
+    /** Euler angles in degrees (the dump's `rotation` field is the node's eulerAngles). */
+    rotation: { x: number; y: number; z: number };
+    scale: { x: number; y: number; z: number };
+    /** cc.UITransform contentSize, null when the node has no UITransform. */
+    size: { width: number; height: number } | null;
+    /** cc.UITransform anchorPoint, null when the node has no UITransform. */
+    anchor: { x: number; y: number } | null;
+}
+
+/** Default cap on `query-node` round trips for the audits (check_scene / check_viewport). */
+const DEFAULT_AUDIT_MAX_NODES = 500;
+/** Default cap on `query-node` round trips for capture_snapshot / diff_snapshot. */
+const DEFAULT_SNAPSHOT_MAX_NODES = 1000;
+const HARD_MAX_NODES = 5000;
+
 export class ValidationTools implements ToolExecutor {
     private snapshots: Map<string, SceneSnapshot> = new Map();
     private latestSnapshotId: string | null = null;
+
+    private resolveMaxNodes(raw: any, fallback: number): number {
+        const n = Math.floor(Number(raw));
+        if (!Number.isFinite(n) || n <= 0) return fallback;
+        return Math.min(n, HARD_MAX_NODES);
+    }
+
+    /** Plain value of a dump field: node and component properties of a `query-node` dump are `{ value }` wrappers. */
+    private dumpValue(field: any): any {
+        return field && typeof field === 'object' && 'value' in field ? field.value : field;
+    }
+
+    private round3(value: any): number {
+        const n = Number(value);
+        return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
+    }
+
+    private vec3Of(field: any, fallback: number): { x: number; y: number; z: number } {
+        const v = this.dumpValue(field);
+        if (!v || typeof v !== 'object') return { x: fallback, y: fallback, z: fallback };
+        return {
+            x: this.round3(v.x ?? fallback),
+            y: this.round3(v.y ?? fallback),
+            z: this.round3(v.z ?? fallback)
+        };
+    }
+
+    /** Component class names of a node-tree entry (`components: [{ type, value: componentUuid }]`). */
+    private treeComponentTypes(node: any): string[] {
+        return Array.isArray(node?.components)
+            ? node.components.map((c: any) => String(c?.type || c?.name || ''))
+            : [];
+    }
+
+    /** Depth-first list of the node tree returned by `scene` -> `query-node-tree`. */
+    private flattenTree(tree: any): Array<{ node: any; parentUuid: string | null }> {
+        const out: Array<{ node: any; parentUuid: string | null }> = [];
+        const walk = (node: any, parentUuid: string | null) => {
+            if (!node || typeof node !== 'object') return;
+            out.push({ node, parentUuid });
+            if (Array.isArray(node.children)) {
+                for (const child of node.children) walk(child, node.uuid);
+            }
+        };
+        walk(tree, null);
+        return out;
+    }
+
+    /**
+     * Runs `scene` -> `query-node` for the given nodes, a few at a time.
+     * The node tree has no position / size, so these dumps are the only source for them.
+     */
+    private async queryNodeDumps(uuids: string[]): Promise<{ dumps: Map<string, any>; failed: Array<{ uuid: string; error: string }> }> {
+        const dumps = new Map<string, any>();
+        const failed: Array<{ uuid: string; error: string }> = [];
+        const batchSize = 16;
+        for (let i = 0; i < uuids.length; i += batchSize) {
+            const batch = uuids.slice(i, i + batchSize);
+            await Promise.all(batch.map(async (uuid) => {
+                try {
+                    const dump = await Editor.Message.request('scene', 'query-node', uuid);
+                    if (dump && typeof dump === 'object') {
+                        dumps.set(uuid, dump);
+                    } else {
+                        failed.push({ uuid, error: 'query-node returned no dump' });
+                    }
+                } catch (err: any) {
+                    failed.push({ uuid, error: err?.message || String(err) });
+                }
+            }));
+        }
+        return { dumps, failed };
+    }
+
+    /** Reads active / transform / UITransform size from a `query-node` dump. */
+    private readTransformState(dump: any, fallbackActive: boolean): NodeTransformState {
+        const activeValue = this.dumpValue(dump?.active);
+        let size: { width: number; height: number } | null = null;
+        let anchor: { x: number; y: number } | null = null;
+        const comps: any[] = Array.isArray(dump?.__comps__) ? dump.__comps__ : [];
+        const uiTransform = comps.find(c => c && c.type === 'cc.UITransform');
+        if (uiTransform) {
+            const contentSize = this.dumpValue(uiTransform.value?.contentSize);
+            if (contentSize && typeof contentSize === 'object') {
+                size = { width: this.round3(contentSize.width), height: this.round3(contentSize.height) };
+            }
+            const anchorPoint = this.dumpValue(uiTransform.value?.anchorPoint);
+            if (anchorPoint && typeof anchorPoint === 'object') {
+                anchor = { x: this.round3(anchorPoint.x), y: this.round3(anchorPoint.y) };
+            }
+        }
+        return {
+            active: typeof activeValue === 'boolean' ? activeValue : fallbackActive,
+            position: this.vec3Of(dump?.position, 0),
+            rotation: this.vec3Of(dump?.rotation, 0),
+            scale: this.vec3Of(dump?.scale, 1),
+            size,
+            anchor
+        };
+    }
+
+    /**
+     * Current scene as snapshot records.
+     * Name, parent and component types come from the node tree; active / position / rotation / scale /
+     * UITransform size come from `query-node` dumps, read for at most `maxNodes` nodes. With a `baseline`
+     * the dumps go first to the nodes the baseline holds a transform for, then to nodes that are new.
+     */
+    private async readSceneState(maxNodes: number, baseline?: Record<string, any>): Promise<{
+        nodes: Record<string, any>;
+        nodeCount: number;
+        transformNodeCount: number;
+        wantedTransforms: number;
+        truncated: boolean;
+        failed: Array<{ uuid: string; error: string }>;
+    } | null> {
+        const tree: any = await Editor.Message.request('scene', 'query-node-tree');
+        if (!tree) return null;
+
+        const entries = this.flattenTree(tree);
+        const nodes: Record<string, any> = {};
+        for (const { node, parentUuid } of entries) {
+            nodes[node.uuid] = {
+                uuid: node.uuid,
+                name: node.name,
+                active: node.active !== false,
+                parent: parentUuid,
+                components: this.treeComponentTypes(node),
+                transform: null
+            };
+        }
+
+        // The scene root is not a cc.Node: its dump has no position / rotation / scale
+        const dumpable = entries.filter(e => !e.node.isScene).map(e => e.node.uuid as string);
+        let wanted: string[];
+        if (baseline) {
+            const known = dumpable.filter(uuid => baseline[uuid] && baseline[uuid].transform);
+            const added = dumpable.filter(uuid => !baseline[uuid]);
+            wanted = known.concat(added);
+        } else {
+            wanted = dumpable;
+        }
+        const selected = wanted.slice(0, maxNodes);
+        const { dumps, failed } = await this.queryNodeDumps(selected);
+
+        for (const [uuid, dump] of dumps) {
+            const record = nodes[uuid];
+            if (!record) continue;
+            const state = this.readTransformState(dump, record.active);
+            record.active = state.active;
+            record.transform = {
+                position: state.position,
+                rotation: state.rotation,
+                scale: state.scale,
+                size: state.size,
+                anchor: state.anchor
+            };
+        }
+
+        return {
+            nodes,
+            nodeCount: entries.length,
+            transformNodeCount: dumps.size,
+            wantedTransforms: wanted.length,
+            truncated: wanted.length > selected.length,
+            failed
+        };
+    }
 
     getTools(): ToolDefinition[] {
         return [
@@ -36,11 +228,12 @@ export class ValidationTools implements ToolExecutor {
                                 'check_scene', 'check_assets', 'check_viewport', 'check_physics', 'validate_json',
                                 'capture_snapshot', 'diff_snapshot', 'list_snapshots', 'restore_snapshot'
                             ],
-                            description: 'Validation action opcode: "check_physics" = audit colliders, contact listeners, and body types | "check_scene" = audit scene hierarchy | "check_assets" = scan broken GUID references | "check_viewport" = find out-of-bounds nodes | "capture_snapshot" = capture scene state snapshot | "diff_snapshot" = visual regression diff against snapshot | "list_snapshots" = list captured snapshots | "restore_snapshot" = restore scene to snapshot | "validate_json" = validate & auto-fix JSON'
+                            description: 'Validation action opcode: "check_physics" = audit colliders, contact listeners, and body types | "check_scene" = audit scene hierarchy | "check_assets" = scan broken GUID references | "check_viewport" = find UI nodes whose local position is beyond the threshold | "capture_snapshot" = record names, parents, active flags, transforms, UITransform sizes and component types as a comparison baseline | "diff_snapshot" = compare the current scene against a snapshot | "list_snapshots" = list captured snapshots | "restore_snapshot" = NOT SUPPORTED (always fails: a snapshot is a comparison baseline, the scene cannot be rebuilt from it) | "validate_json" = validate & auto-fix JSON'
                         },
                         threshold: { type: 'number', default: 3000, description: 'Out-of-bounds pixel threshold for viewport check' },
+                        maxNodes: { type: 'number', description: 'Cap on the nodes read one by one from the editor (scene query-node): default 500 for check_scene / check_viewport, 1000 for capture_snapshot / diff_snapshot, maximum 5000. The result says when the cap was hit.' },
                         tag: { type: 'string', description: 'Label or tag for capture_snapshot' },
-                        snapshotId: { type: 'string', description: 'Target snapshot ID for diff_snapshot or restore_snapshot' },
+                        snapshotId: { type: 'string', description: 'Target snapshot ID for diff_snapshot' },
                         jsonString: { type: 'string', description: 'JSON string to validate/repair' },
                         target: { type: 'string', description: 'Target file or folder to audit for check_physics (default: "db://assets")' }
                     },
@@ -65,27 +258,29 @@ export class ValidationTools implements ToolExecutor {
             },
             {
                 name: 'check_viewport',
-                description: 'VIEWPORT AUDIT: Detect scene nodes positioned outside visible camera bounds beyond threshold coordinates.',
+                description: 'VIEWPORT AUDIT: Find nodes with a cc.UITransform whose local position (relative to the parent) is beyond the threshold on X or Y. Positions are read node by node from the editor, up to maxNodes.',
                 inputSchema: {
                     type: 'object',
                     properties: {
-                        threshold: { type: 'number', default: 3000, description: 'Pixel threshold distance from origin' }
+                        threshold: { type: 'number', default: 3000, description: 'Pixel threshold distance from the parent origin' },
+                        maxNodes: { type: 'number', default: 500, description: 'Cap on the nodes read from the editor (maximum 5000)' }
                     }
                 }
             },
             {
                 name: 'capture_snapshot',
-                description: 'CAPTURE SCENE SNAPSHOT: Record lightweight hierarchy hash, node transforms, and component state of active scene for regression tracking.',
+                description: 'CAPTURE SCENE SNAPSHOT: Record a comparison baseline of the active scene: per node its name, parent, active flag, position / rotation / scale, UITransform size and component types. Other component properties are not recorded.',
                 inputSchema: {
                     type: 'object',
                     properties: {
-                        tag: { type: 'string', description: 'Descriptive label for this snapshot' }
+                        tag: { type: 'string', description: 'Descriptive label for this snapshot' },
+                        maxNodes: { type: 'number', default: 1000, description: 'Cap on the nodes whose transform is read from the editor (maximum 5000); nodes beyond it are tracked by hierarchy only' }
                     }
                 }
             },
             {
                 name: 'diff_snapshot',
-                description: 'SCENE DIFF: Compare current scene tree against a captured snapshot and output a structured Markdown diff of added, modified, and removed nodes.',
+                description: 'SCENE DIFF: Compare the current scene against a captured snapshot and output a structured Markdown diff of added, removed and modified nodes (name, parent, active, position, rotation, scale, UITransform size, component types).',
                 inputSchema: {
                     type: 'object',
                     properties: {
@@ -103,7 +298,7 @@ export class ValidationTools implements ToolExecutor {
             },
             {
                 name: 'restore_snapshot',
-                description: 'RESTORE SNAPSHOT: Revert active scene to the saved state corresponding to a captured snapshot.',
+                description: 'RESTORE SNAPSHOT: NOT SUPPORTED. Always returns an error: a snapshot is a comparison baseline for diff_snapshot, the scene cannot be rebuilt from it.',
                 inputSchema: {
                     type: 'object',
                     properties: {
@@ -225,6 +420,8 @@ export class ValidationTools implements ToolExecutor {
 
             const issues: Array<{ type: 'error' | 'warning'; message: string; nodeName: string; nodeUuid: string; recommendation?: string }> = [];
             const seenSiblingNames = new Map<string, Set<string>>();
+            // Nodes whose UITransform size has to be read with `query-node` (the node tree does not carry it)
+            const zeroSizeCandidates: Array<{ name: string; uuid: string }> = [];
 
             const walk = (node: any, parentUuid: string, parentHasLayout: boolean = false, parentLayoutType?: string) => {
                 // 1. Check duplicate sibling names
@@ -246,7 +443,6 @@ export class ValidationTools implements ToolExecutor {
 
                 let hasUITransform = false;
                 let hasUIRenderer = false;
-                let contentSize = { width: 100, height: 100 };
                 let currentHasLayout = false;
                 let currentLayoutType = 'NONE';
                 let hasWidget = false;
@@ -256,9 +452,6 @@ export class ValidationTools implements ToolExecutor {
                         const compType = comp.type || comp.name || '';
                         if (compType.includes('UITransform')) {
                             hasUITransform = true;
-                            if (comp.value && comp.value.contentSize) {
-                                contentSize = comp.value.contentSize;
-                            }
                         }
                         if (compType.includes('Sprite') || compType.includes('Label') || compType.includes('Button') || compType.includes('RichText') || compType.includes('Mask') || compType.includes('Graphics')) {
                             hasUIRenderer = true;
@@ -283,15 +476,9 @@ export class ValidationTools implements ToolExecutor {
                         });
                     }
 
-                    // 3. Zero size container with visible render component
-                    if (hasUIRenderer && hasUITransform && contentSize.width === 0 && contentSize.height === 0 && node.active !== false) {
-                        issues.push({
-                            type: 'warning',
-                            message: `Node has visible UI renderer but UITransform contentSize is 0x0`,
-                            nodeName: node.name,
-                            nodeUuid: node.uuid,
-                            recommendation: 'Set positive contentSize width and height on UITransform.'
-                        });
+                    // 3. Zero size container with visible render component: the size is read after the walk
+                    if (hasUIRenderer && hasUITransform && node.active !== false) {
+                        zeroSizeCandidates.push({ name: node.name, uuid: node.uuid });
                     }
 
                     // 4. Conflicting Widget on Layout child
@@ -315,16 +502,52 @@ export class ValidationTools implements ToolExecutor {
 
             walk(tree, 'root');
 
-            return {
+            // 3 (continued). contentSize comes from `query-node` dumps, capped to keep the round trips bounded
+            const maxNodes = this.resolveMaxNodes(args?.maxNodes, DEFAULT_AUDIT_MAX_NODES);
+            const sizeChecked = zeroSizeCandidates.slice(0, maxNodes);
+            const { dumps, failed } = await this.queryNodeDumps(sizeChecked.map(c => c.uuid));
+            for (const candidate of sizeChecked) {
+                const dump = dumps.get(candidate.uuid);
+                if (!dump) continue;
+                const state = this.readTransformState(dump, true);
+                if (state.active && state.size && state.size.width === 0 && state.size.height === 0) {
+                    issues.push({
+                        type: 'warning',
+                        message: `Node has visible UI renderer but UITransform contentSize is 0x0`,
+                        nodeName: candidate.name,
+                        nodeUuid: candidate.uuid,
+                        recommendation: 'Set positive contentSize width and height on UITransform.'
+                    });
+                }
+            }
+
+            const notes: string[] = [];
+            if (zeroSizeCandidates.length > sizeChecked.length) {
+                notes.push(`Zero-size check: only the first ${sizeChecked.length} of ${zeroSizeCandidates.length} UI renderer nodes were read (maxNodes=${maxNodes}); pass a larger maxNodes to check the rest.`);
+            }
+            if (failed.length > 0) {
+                notes.push(`Zero-size check: ${failed.length} node(s) could not be read with query-node and were not checked (first error: ${failed[0].error}).`);
+            }
+
+            const response: ToolResponse = {
                 success: true,
                 message: issues.length === 0 ? '✅ Scene validation passed with 0 issues' : `⚠️ Found ${issues.length} issue(s)`,
                 data: {
                     totalIssues: issues.length,
                     errorCount: issues.filter(i => i.type === 'error').length,
                     warningCount: issues.filter(i => i.type === 'warning').length,
+                    zeroSizeCheck: {
+                        candidates: zeroSizeCandidates.length,
+                        checked: dumps.size,
+                        truncated: zeroSizeCandidates.length > sizeChecked.length,
+                        maxNodes,
+                        failedNodes: failed
+                    },
                     issues
                 }
             };
+            if (notes.length > 0) response.warning = notes.join(' ');
+            return response;
         } catch (err: any) {
             return { success: false, error: `Scene validation failed: ${err.message}` };
         }
@@ -352,39 +575,27 @@ export class ValidationTools implements ToolExecutor {
                 }
             }
 
-            // Scan scene node components for broken GUID references
-            const tree: any = await Editor.Message.request('scene', 'query-node-tree');
-            if (tree) {
-                const scanNodeRefs = (node: any) => {
-                    if (Array.isArray(node.components)) {
-                        for (const comp of node.components) {
-                            if (comp.value && typeof comp.value === 'object') {
-                                for (const [propKey, propVal] of Object.entries(comp.value)) {
-                                    if (propVal && typeof propVal === 'object') {
-                                        const refUuid = (propVal as any).__uuid__;
-                                        if (refUuid && typeof refUuid === 'string') {
-                                            if (!validUuids.has(refUuid)) {
-                                                issues.push({
-                                                    type: 'error',
-                                                    message: `Broken asset reference in component "${comp.type || comp.name}" property "${propKey}" -> non-existent UUID: ${refUuid}`,
-                                                    nodeName: node.name,
-                                                    nodeUuid: node.uuid,
-                                                    brokenUuid: refUuid
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            // The open scene: the editor itself knows which nodes point at an asset or a script that is gone
+            // (the node tree does not carry property values, so they cannot be scanned from it).
+            let sceneNodesChecked = false;
+            try {
+                const missing: any = await Editor.Message.request('scene', 'query-nodes-miss-assets');
+                if (Array.isArray(missing)) {
+                    sceneNodesChecked = true;
+                    const tree: any = missing.length > 0 ? await Editor.Message.request('scene', 'query-node-tree') : null;
+                    const pathOf = new Map<string, string>();
+                    walkNodeTree(tree, (node, nodePath) => pathOf.set(node.uuid, nodePath));
+                    for (const nodeUuid of missing) {
+                        issues.push({
+                            type: 'error',
+                            message: 'A component of this node references an asset or a script that no longer exists',
+                            nodeUuid,
+                            nodePath: pathOf.get(nodeUuid) || null
+                        });
                     }
-                    if (Array.isArray(node.children)) {
-                        for (const child of node.children) {
-                            scanNodeRefs(child);
-                        }
-                    }
-                };
-                scanNodeRefs(tree);
+                }
+            } catch {
+                sceneNodesChecked = false;
             }
 
             return {
@@ -392,9 +603,11 @@ export class ValidationTools implements ToolExecutor {
                 message: issues.length === 0 ? `✅ Asset integrity check passed (${assets ? assets.length : 0} assets verified)` : `⚠️ Found ${issues.length} asset issue(s)`,
                 data: {
                     scannedAssets: assets ? assets.length : 0,
+                    sceneNodesChecked,
                     issuesCount: issues.length,
                     issues
-                }
+                },
+                ...(sceneNodesChecked ? {} : { warning: 'The open scene could not be checked for missing references (no scene process answered); only the asset database was checked.' })
             };
         } catch (err: any) {
             return { success: false, error: `Asset validation failed: ${err.message}` };
@@ -410,34 +623,66 @@ export class ValidationTools implements ToolExecutor {
             if (!tree) return { success: false, error: 'No active scene' };
 
             const outOfBounds: any[] = [];
-            const threshold = args?.threshold || 3000;
+            const requestedThreshold = Number(args?.threshold);
+            const threshold = Number.isFinite(requestedThreshold) && requestedThreshold > 0 ? requestedThreshold : 3000;
+            const maxNodes = this.resolveMaxNodes(args?.maxNodes, DEFAULT_AUDIT_MAX_NODES);
 
-            const scanPos = (node: any) => {
-                const pos = node.position;
-                if (pos) {
-                    if (Math.abs(pos.x) > threshold || Math.abs(pos.y) > threshold) {
-                        outOfBounds.push({
-                            name: node.name,
-                            uuid: node.uuid,
-                            position: pos,
-                            warning: `Position exceeds threshold (+/- ${threshold}px)`
-                        });
-                    }
-                }
-                if (Array.isArray(node.children)) {
-                    for (const c of node.children) scanPos(c);
-                }
-            };
+            // `query-node-tree` carries no position, so each position comes from `query-node`.
+            // Only nodes with a cc.UITransform are read, up to maxNodes, to bound the editor round trips.
+            const allNodes = this.flattenTree(tree).filter(e => !e.node.isScene);
+            const candidates = allNodes.filter(e => this.treeComponentTypes(e.node).includes('cc.UITransform'));
+            const selected = candidates.slice(0, maxNodes);
+            const { dumps, failed } = await this.queryNodeDumps(selected.map(e => e.node.uuid));
+            if (selected.length > 0 && dumps.size === 0) {
+                return {
+                    success: false,
+                    error: `Viewport check could not read any node position: query-node failed for all ${selected.length} node(s) (first error: ${failed[0]?.error || 'unknown'})`
+                };
+            }
 
-            scanPos(tree);
-            return {
+            for (const { node } of selected) {
+                const dump = dumps.get(node.uuid);
+                if (!dump) continue;
+                const pos = this.vec3Of(dump.position, 0);
+                if (Math.abs(pos.x) > threshold || Math.abs(pos.y) > threshold) {
+                    outOfBounds.push({
+                        name: node.name,
+                        uuid: node.uuid,
+                        path: node.path,
+                        position: pos,
+                        warning: `Local position exceeds threshold (+/- ${threshold}px)`
+                    });
+                }
+            }
+
+            const truncated = candidates.length > selected.length;
+            const notes: string[] = [];
+            if (truncated) {
+                notes.push(`Only the first ${selected.length} of ${candidates.length} nodes with cc.UITransform were checked (maxNodes=${maxNodes}); pass a larger maxNodes to check the rest.`);
+            }
+            if (failed.length > 0) {
+                notes.push(`${failed.length} node(s) could not be read with query-node and were not checked (first error: ${failed[0].error}).`);
+            }
+
+            const response: ToolResponse = {
                 success: true,
+                message: `${outOfBounds.length} of ${dumps.size} checked node(s) have a local position beyond +/- ${threshold}px`,
                 data: {
                     threshold,
+                    positionSpace: 'local (relative to the parent node)',
+                    totalNodes: allNodes.length,
+                    uiTransformNodes: candidates.length,
+                    checkedNodes: dumps.size,
+                    notCheckedWithoutUITransform: allNodes.length - candidates.length,
+                    truncated,
+                    maxNodes,
+                    failedNodes: failed,
                     outOfBoundsCount: outOfBounds.length,
                     nodes: outOfBounds
                 }
             };
+            if (notes.length > 0) response.warning = notes.join(' ');
+            return response;
         } catch (err: any) {
             return { success: false, error: `Viewport check failed: ${err.message}` };
         }
@@ -448,42 +693,21 @@ export class ValidationTools implements ToolExecutor {
             if (typeof Editor === 'undefined' || !Editor.Message) {
                 return { success: false, error: 'Editor environment unavailable' };
             }
-            const tree: any = await Editor.Message.request('scene', 'query-node-tree');
-            if (!tree) {
+            // The node tree gives name / parent / component types; active, position, rotation, scale and
+            // UITransform size are read from `query-node` dumps (the tree does not contain them).
+            const maxNodes = this.resolveMaxNodes(args?.maxNodes, DEFAULT_SNAPSHOT_MAX_NODES);
+            const state = await this.readSceneState(maxNodes);
+            if (!state) {
                 return { success: false, error: 'No active scene tree to capture' };
             }
-
-            let nodeCount = 0;
-            const normalizedNodes: Record<string, any> = {};
-
-            const indexTree = (node: any, parentUuid: string | null) => {
-                nodeCount++;
-                const compList = Array.isArray(node.components)
-                    ? node.components.map((c: any) => ({
-                        type: c.type || c.name || '',
-                        value: c.value || {}
-                    }))
-                    : [];
-
-                normalizedNodes[node.uuid] = {
-                    uuid: node.uuid,
-                    name: node.name,
-                    active: node.active !== false,
-                    parent: parentUuid,
-                    position: node.position ? { x: Math.round(node.position.x), y: Math.round(node.position.y), z: Math.round(node.position.z || 0) } : { x: 0, y: 0, z: 0 },
-                    rotation: node.rotation ? { x: node.rotation.x, y: node.rotation.y, z: node.rotation.z, w: node.rotation.w } : null,
-                    scale: node.scale ? { x: node.scale.x, y: node.scale.y, z: node.scale.z } : { x: 1, y: 1, z: 1 },
-                    components: compList
+            if (state.wantedTransforms > 0 && state.transformNodeCount === 0) {
+                return {
+                    success: false,
+                    error: `Snapshot not captured: query-node failed for all ${Math.min(state.wantedTransforms, maxNodes)} node(s), so no transform could be recorded (first error: ${state.failed[0]?.error || 'unknown'})`
                 };
+            }
 
-                if (Array.isArray(node.children)) {
-                    for (const c of node.children) {
-                        indexTree(c, node.uuid);
-                    }
-                }
-            };
-
-            indexTree(tree, null);
+            const { nodes: normalizedNodes, nodeCount } = state;
 
             const hash = crypto.createHash('sha256').update(JSON.stringify(normalizedNodes)).digest('hex').slice(0, 12);
             const tag = args?.tag || `Snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}`;
@@ -494,6 +718,9 @@ export class ValidationTools implements ToolExecutor {
                 tag,
                 timestamp: Date.now(),
                 nodeCount,
+                transformNodeCount: state.transformNodeCount,
+                truncated: state.truncated,
+                maxNodes,
                 hash,
                 nodes: normalizedNodes
             };
@@ -507,17 +734,31 @@ export class ValidationTools implements ToolExecutor {
                 if (oldestKey) this.snapshots.delete(oldestKey);
             }
 
-            return {
+            const notes: string[] = [];
+            if (state.truncated) {
+                notes.push(`Transforms were recorded for the first ${state.transformNodeCount} of ${state.wantedTransforms} nodes (maxNodes=${maxNodes}); the other nodes are tracked by name / parent / active / component types only. Pass a larger maxNodes to cover them.`);
+            }
+            if (state.failed.length > 0) {
+                notes.push(`${state.failed.length} node(s) could not be read with query-node; they are tracked without transform (first error: ${state.failed[0].error}).`);
+            }
+
+            const response: ToolResponse = {
                 success: true,
-                message: `✅ Captured scene snapshot "${tag}" (${nodeCount} nodes, hash: ${hash})`,
+                message: `✅ Captured scene snapshot "${tag}" (${nodeCount} nodes, transforms for ${state.transformNodeCount}, hash: ${hash})`,
                 data: {
                     snapshotId,
                     tag,
                     timestamp: snapshot.timestamp,
                     nodeCount,
+                    transformNodeCount: state.transformNodeCount,
+                    truncated: state.truncated,
+                    maxNodes,
+                    tracked: ['name', 'parent', 'active', 'position', 'rotation', 'scale', 'UITransform contentSize / anchorPoint', 'component types'],
                     hash
                 }
             };
+            if (notes.length > 0) response.warning = notes.join(' ');
+            return response;
         } catch (err: any) {
             return { success: false, error: `Failed to capture snapshot: ${err.message}` };
         }
@@ -537,40 +778,37 @@ export class ValidationTools implements ToolExecutor {
             }
 
             const baseSnapshot = this.snapshots.get(targetId)!;
-            const tree: any = await Editor.Message.request('scene', 'query-node-tree');
-            if (!tree) {
+
+            // Read the current scene the same way the snapshot was captured: transforms come from `query-node`,
+            // first for the nodes the baseline holds a transform for, then for nodes that are new.
+            const maxNodes = this.resolveMaxNodes(args?.maxNodes, baseSnapshot.maxNodes || DEFAULT_SNAPSHOT_MAX_NODES);
+            const state = await this.readSceneState(maxNodes, baseSnapshot.nodes);
+            if (!state) {
                 return { success: false, error: 'No active scene tree to compare' };
             }
-
-            const currentNodes: Record<string, any> = {};
-            const indexTree = (node: any, parentUuid: string | null) => {
-                const compList = Array.isArray(node.components)
-                    ? node.components.map((c: any) => ({
-                        type: c.type || c.name || '',
-                        value: c.value || {}
-                    }))
-                    : [];
-
-                currentNodes[node.uuid] = {
-                    uuid: node.uuid,
-                    name: node.name,
-                    active: node.active !== false,
-                    parent: parentUuid,
-                    position: node.position ? { x: Math.round(node.position.x), y: Math.round(node.position.y), z: Math.round(node.position.z || 0) } : { x: 0, y: 0, z: 0 },
-                    rotation: node.rotation ? { x: node.rotation.x, y: node.rotation.y, z: node.rotation.z, w: node.rotation.w } : null,
-                    scale: node.scale ? { x: node.scale.x, y: node.scale.y, z: node.scale.z } : { x: 1, y: 1, z: 1 },
-                    components: compList
+            if (state.wantedTransforms > 0 && state.transformNodeCount === 0) {
+                return {
+                    success: false,
+                    error: `Snapshot diff not computed: query-node failed for all ${Math.min(state.wantedTransforms, maxNodes)} node(s), so the current transforms are unknown (first error: ${state.failed[0]?.error || 'unknown'})`
                 };
-
-                if (Array.isArray(node.children)) {
-                    for (const c of node.children) indexTree(c, node.uuid);
-                }
-            };
-            indexTree(tree, null);
+            }
+            const currentNodes = state.nodes;
 
             const added: any[] = [];
             const removed: any[] = [];
             const modified: any[] = [];
+            // Nodes present on both sides whose transform is missing on one side (beyond maxNodes, or query-node failed)
+            let transformNotCompared = 0;
+
+            const fmtVec = (v: any): string => `(${v.x},${v.y},${v.z})`;
+            const sameVec = (a: any, b: any): boolean => a.x === b.x && a.y === b.y && a.z === b.z;
+            const fmtSize = (s: any): string => (s ? `${s.width}x${s.height}` : 'none');
+            const fmtAnchor = (a: any): string => (a ? `(${a.x},${a.y})` : 'none');
+            const countTypes = (types: string[]): Map<string, number> => {
+                const counts = new Map<string, number>();
+                for (const t of types || []) counts.set(t, (counts.get(t) || 0) + 1);
+                return counts;
+            };
 
             // Detect Added and Modified
             for (const [uuid, curr] of Object.entries(currentNodes)) {
@@ -580,7 +818,7 @@ export class ValidationTools implements ToolExecutor {
                         uuid: curr.uuid,
                         name: curr.name,
                         parent: curr.parent,
-                        position: curr.position,
+                        position: curr.transform ? curr.transform.position : null,
                         componentCount: curr.components.length
                     });
                 } else {
@@ -588,18 +826,43 @@ export class ValidationTools implements ToolExecutor {
                     if (curr.name !== base.name) changes.push(`Name: "${base.name}" -> "${curr.name}"`);
                     if (curr.parent !== base.parent) changes.push(`Parent: "${base.parent}" -> "${curr.parent}"`);
                     if (curr.active !== base.active) changes.push(`Active: ${base.active} -> ${curr.active}`);
-                    
-                    if (curr.position.x !== base.position.x || curr.position.y !== base.position.y || curr.position.z !== base.position.z) {
-                        changes.push(`Position: (${base.position.x},${base.position.y},${base.position.z}) -> (${curr.position.x},${curr.position.y},${curr.position.z})`);
-                    }
-                    if (curr.scale.x !== base.scale.x || curr.scale.y !== base.scale.y) {
-                        changes.push(`Scale: (${base.scale.x},${base.scale.y}) -> (${curr.scale.x},${curr.scale.y})`);
+
+                    const bt = base.transform;
+                    const ct = curr.transform;
+                    if (bt && ct) {
+                        if (!sameVec(ct.position, bt.position)) {
+                            changes.push(`Position: ${fmtVec(bt.position)} -> ${fmtVec(ct.position)}`);
+                        }
+                        if (!sameVec(ct.rotation, bt.rotation)) {
+                            changes.push(`Rotation: ${fmtVec(bt.rotation)} -> ${fmtVec(ct.rotation)}`);
+                        }
+                        if (!sameVec(ct.scale, bt.scale)) {
+                            changes.push(`Scale: ${fmtVec(bt.scale)} -> ${fmtVec(ct.scale)}`);
+                        }
+                        if (fmtSize(ct.size) !== fmtSize(bt.size)) {
+                            changes.push(`Size: ${fmtSize(bt.size)} -> ${fmtSize(ct.size)}`);
+                        }
+                        if (fmtAnchor(ct.anchor) !== fmtAnchor(bt.anchor)) {
+                            changes.push(`Anchor: ${fmtAnchor(bt.anchor)} -> ${fmtAnchor(ct.anchor)}`);
+                        }
+                    } else if (curr.parent !== null) {
+                        // Not the scene root, and the transform is unknown on at least one side
+                        transformNotCompared++;
                     }
 
-                    const baseCompTypes = base.components.map((c: any) => c.type);
-                    const currCompTypes = curr.components.map((c: any) => c.type);
-                    const addedComps = currCompTypes.filter((t: string) => !baseCompTypes.includes(t));
-                    const removedComps = baseCompTypes.filter((t: string) => !currCompTypes.includes(t));
+                    // Component types are compared with their counts, so a second cc.Sprite or a removed duplicate shows up
+                    const baseCounts = countTypes(base.components);
+                    const currCounts = countTypes(curr.components);
+                    const addedComps: string[] = [];
+                    const removedComps: string[] = [];
+                    for (const [type, count] of currCounts) {
+                        const diff = count - (baseCounts.get(type) || 0);
+                        if (diff > 0) addedComps.push(diff > 1 ? `${type} x${diff}` : type);
+                    }
+                    for (const [type, count] of baseCounts) {
+                        const diff = count - (currCounts.get(type) || 0);
+                        if (diff > 0) removedComps.push(diff > 1 ? `${type} x${diff}` : type);
+                    }
                     if (addedComps.length > 0) changes.push(`Components added: ${addedComps.join(', ')}`);
                     if (removedComps.length > 0) changes.push(`Components removed: ${removedComps.join(', ')}`);
 
@@ -632,7 +895,8 @@ export class ValidationTools implements ToolExecutor {
             if (added.length > 0) {
                 md += `#### ➕ Added Nodes (${added.length})\n| Name | UUID | Parent | Position |\n|---|---|---|---|\n`;
                 for (const a of added) {
-                    md += `| ${a.name} | \`${a.uuid}\` | \`${a.parent || 'root'}\` | (${a.position.x}, ${a.position.y}) |\n`;
+                    const pos = a.position ? `(${a.position.x}, ${a.position.y})` : 'not read';
+                    md += `| ${a.name} | \`${a.uuid}\` | \`${a.parent || 'root'}\` | ${pos} |\n`;
                 }
                 md += `\n`;
             }
@@ -653,11 +917,25 @@ export class ValidationTools implements ToolExecutor {
                 md += `\n`;
             }
 
+            const compared = ['name', 'parent', 'active', 'position', 'rotation', 'scale', 'UITransform contentSize / anchorPoint', 'component types'];
+
             if (added.length === 0 && removed.length === 0 && modified.length === 0) {
-                md += `*No hierarchy or transform changes detected between current scene and snapshot.*\n`;
+                md += `*No change detected in: ${compared.join(', ')}.*\n`;
+            }
+            md += `\n*Compared: ${compared.join(', ')}. Other component properties are not tracked by snapshots.*\n`;
+
+            const notes: string[] = [];
+            if (transformNotCompared > 0) {
+                notes.push(`The transform / size of ${transformNotCompared} node(s) could not be compared (not recorded in the snapshot or not readable now: beyond maxNodes=${maxNodes}, or query-node failed); for them only name, parent, active and component types were compared.`);
+            }
+            if (state.failed.length > 0) {
+                notes.push(`${state.failed.length} node(s) could not be read with query-node (first error: ${state.failed[0].error}).`);
+            }
+            if (notes.length > 0) {
+                md += `\n*${notes.join(' ')}*\n`;
             }
 
-            return {
+            const response: ToolResponse = {
                 success: true,
                 message: `Snapshot diff: +${added.length} -${removed.length} ~${modified.length}`,
                 data: {
@@ -666,12 +944,16 @@ export class ValidationTools implements ToolExecutor {
                     addedCount: added.length,
                     removedCount: removed.length,
                     modifiedCount: modified.length,
+                    compared,
+                    transformNotCompared,
                     added,
                     removed,
                     modified,
                     markdownReport: md
                 }
             };
+            if (notes.length > 0) response.warning = notes.join(' ');
+            return response;
         } catch (err: any) {
             return { success: false, error: `Failed to compute snapshot diff: ${err.message}` };
         }
@@ -684,6 +966,8 @@ export class ValidationTools implements ToolExecutor {
             timestamp: s.timestamp,
             date: new Date(s.timestamp).toISOString(),
             nodeCount: s.nodeCount,
+            transformNodeCount: s.transformNodeCount,
+            truncated: s.truncated,
             hash: s.hash,
             isLatest: s.id === this.latestSnapshotId
         }));
@@ -698,38 +982,27 @@ export class ValidationTools implements ToolExecutor {
         };
     }
 
+    /**
+     * Restoring is not supported, and this never touches the scene.
+     * A snapshot holds a comparison baseline (names, parents, active flags, transforms, UITransform sizes,
+     * component types), not a serialized scene, so the scene cannot be rebuilt from it. The previous
+     * implementation sent `open-scene` for the scene that is already open; the editor returns early for
+     * that without loading anything (scene proxy `_open`: `this.current === uuid`), yet success was reported.
+     */
     public async restoreSnapshot(args?: any): Promise<ToolResponse> {
-        try {
-            if (typeof Editor === 'undefined' || !Editor.Message) {
-                return { success: false, error: 'Editor environment unavailable' };
+        const targetId = args?.snapshotId || this.latestSnapshotId;
+        const snapshot = targetId ? this.snapshots.get(targetId) : undefined;
+        return {
+            success: false,
+            error: 'restore_snapshot is not supported and changed nothing: a snapshot is a comparison baseline for diff_snapshot (node names, parents, active flags, transforms, UITransform sizes and component types), not a copy of the scene, so the scene cannot be rebuilt from it. Run diff_snapshot to list what changed since the snapshot, then revert those edits with the node / component tools or undo them in the editor.',
+            data: {
+                supported: false,
+                snapshot: snapshot
+                    ? { snapshotId: snapshot.id, tag: snapshot.tag, nodeCount: snapshot.nodeCount }
+                    : null,
+                availableSnapshots: Array.from(this.snapshots.keys())
             }
-            const targetId = args?.snapshotId || this.latestSnapshotId;
-            if (!targetId || !this.snapshots.has(targetId)) {
-                return {
-                    success: false,
-                    error: `Snapshot "${targetId}" not found. Available: ${Array.from(this.snapshots.keys()).join(', ') || 'none'}`
-                };
-            }
-
-            const snapshot = this.snapshots.get(targetId)!;
-            const currentSceneUuid: string = await Editor.Message.request('scene', 'query-current-scene');
-            if (currentSceneUuid) {
-                await Editor.Message.request('scene', 'open-scene', currentSceneUuid);
-                return {
-                    success: true,
-                    message: `✅ Re-opened scene to reload clean state corresponding to snapshot "${snapshot.tag}"`,
-                    data: { snapshotId: snapshot.id, tag: snapshot.tag, sceneUuid: currentSceneUuid }
-                };
-            }
-
-            return {
-                success: true,
-                message: `Retrieved snapshot "${snapshot.tag}" data for manual recovery`,
-                data: snapshot
-            };
-        } catch (err: any) {
-            return { success: false, error: `Restore failed: ${err.message}` };
-        }
+        };
     }
 
     public async validateJsonParams(jsonString: string, expectedSchema?: any): Promise<ToolResponse> {

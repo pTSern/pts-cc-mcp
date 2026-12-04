@@ -154,7 +154,7 @@ export class AssetResolver {
      * Deeply scans an object or array and resolves any asset paths (db://...) or @spriteFrame / @texture
      * references to their respective UUIDs.
      */
-    public static async resolvePropertiesDeep(data: any): Promise<any> {
+    public static async resolvePropertiesDeep(data: any, keyHint: string = ''): Promise<any> {
         if (!data || typeof data !== 'object') {
             return data;
         }
@@ -162,7 +162,13 @@ export class AssetResolver {
         if (Array.isArray(data)) {
             const resolvedArray = [];
             for (const item of data) {
-                resolvedArray.push(await this.resolvePropertiesDeep(item));
+                if (typeof item === 'string') {
+                    // A list of assets given by URL: each item is resolved like a single value of that property
+                    const wrapped = await this.resolvePropertiesDeep({ [keyHint || 'item']: item });
+                    resolvedArray.push(wrapped[keyHint || 'item']);
+                } else {
+                    resolvedArray.push(await this.resolvePropertiesDeep(item, keyHint));
+                }
             }
             return resolvedArray;
         }
@@ -211,7 +217,7 @@ export class AssetResolver {
                         continue;
                     }
                 }
-                resolvedObj[key] = await this.resolvePropertiesDeep(value);
+                resolvedObj[key] = await this.resolvePropertiesDeep(value, key);
             } else {
                 resolvedObj[key] = value;
             }

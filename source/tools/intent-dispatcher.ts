@@ -206,8 +206,12 @@ export class IntentDispatcher {
                         folder: { type: 'string', default: 'db://assets', description: 'Folder to scan for prefabs' },
                         nodeUuid: { type: 'string', description: 'Target node UUID' },
                         parentUuid: { type: 'string', description: 'Parent node UUID for instantiation' },
-                        savePath: { type: 'string', description: 'Asset path when creating new prefab' },
-                        saveChanges: { type: 'boolean', default: true, description: 'Save changes upon exiting edit mode' },
+                        savePath: { type: 'string', description: 'create: db:// URL of the new prefab (e.g. "db://assets/prefabs/Hero.prefab")' },
+                        overwrite: { type: 'boolean', default: false, description: 'create: replace an existing prefab at savePath (the source node is then not linked to it)' },
+                        name: { type: 'string', description: 'instantiate: name of the new node (default: the prefab name)' },
+                        removeNested: { type: 'boolean', default: false, description: 'unlink: also unlink the nested prefab instances inside the node' },
+                        scenePath: { type: 'string', description: 'exit: scene to open after leaving prefab mode (default: the scene that was open before enter)' },
+                        saveChanges: { type: 'boolean', default: true, description: 'exit: save the prefab first (true), or discard its unsaved changes (false)' },
                         position: {
                             type: 'object',
                             properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
@@ -295,19 +299,25 @@ export class IntentDispatcher {
                         duration: { type: 'number', description: 'Duration in seconds' },
                         sample: { type: 'number', default: 60, description: 'Sample rate' },
                         speed: { type: 'number', default: 1, description: 'Playback speed' },
-                        wrapMode: { type: 'number', description: 'Wrap mode (0: Normal, 1: Loop, 2: PingPong)' },
-                        property: { type: 'string', enum: ['position', 'scale', 'eulerAngles', 'color', 'opacity'], description: 'Property track to edit' },
-                        nodePath: { type: 'string', description: 'Target hierarchy child node path' },
+                        wrapMode: { description: 'Wrap mode by name or engine value: "Normal" (1), "Loop" (2), "PingPong" (22), "Reverse" (36), "LoopReverse" (38), "PingPongReverse" (54)' },
+                        overwrite: { type: 'boolean', default: false, description: 'clip_create: replace an existing clip with an empty one' },
+                        property: { type: 'string', enum: ['position', 'scale', 'eulerAngles', 'color', 'opacity'], description: 'Property track to edit (opacity animates cc.UIOpacity; color needs "component")' },
+                        component: { type: 'string', description: 'color tracks: the renderer whose colour is animated (e.g. "cc.Sprite", "cc.Label")' },
+                        nodePath: { type: 'string', description: 'Node the track belongs to, relative to the animation root ("" or "/" = the root). Required for clip_remove_keyframe unless allNodes is set' },
+                        allNodes: { type: 'boolean', default: false, description: 'clip_remove_keyframe: remove the keyframe on every node instead of one nodePath' },
                         time: { type: 'number', description: 'Keyframe timestamp in seconds' },
-                        value: { description: 'Keyframe value (scalar or array)' },
+                        value: { description: 'Keyframe value (required for clip_add_keyframe): a number, or { x, y, z } / { r, g, b, a }; for graph_set_variable the variable value' },
                         interpolationMode: { type: 'string', enum: ['LINEAR', 'CONSTANT', 'CUBIC'] },
                         frame: { type: 'number', description: 'Event timestamp in seconds' },
                         func: { type: 'string', description: 'Event trigger function' },
                         params: { type: 'array', description: 'Event parameters' },
                         presetName: { type: 'string', enum: ['fade_in', 'fade_out', 'bounce_pop', 'shake', 'button_press', 'pulse', 'spin'] },
                         // FBX Slicing properties
-                        fbxMetaPath: { type: 'string', description: 'Path to .fbx or .fbx.meta asset' },
-                        animations: { type: 'array', description: 'Array of FBX take slices: [{ name, from, to, wrapMode, speed }]' }
+                        fbxMetaPath: { type: 'string', description: 'slice_fbx: db:// URL or UUID of the imported FBX / glTF model' },
+                        animations: { type: 'array', items: { type: 'object' }, description: 'slice_fbx: clips to cut from one take: [{ name, from, to, wrapMode, speed }] (from / to in seconds)' },
+                        sourceTake: { description: 'slice_fbx: name or index of the take to cut, when the model has several' },
+                        replace: { type: 'boolean', default: false, description: 'slice_fbx: replace the existing clips of the take instead of adding to them' },
+                        timeoutMs: { type: 'number', default: 30000, description: 'slice_fbx: how long to wait for the reimport' }
                     },
                     required: ['action']
                 }
@@ -382,13 +392,14 @@ export class IntentDispatcher {
                             type: 'string',
                             enum: [
                                 'check_scene', 'check_assets', 'check_viewport', 'check_physics', 'validate_json',
-                                'capture_snapshot', 'diff_snapshot', 'list_snapshots', 'restore_snapshot'
+                                'capture_snapshot', 'diff_snapshot', 'list_snapshots'
                             ],
-                            description: 'Validation action opcode: "check_physics" = audit colliders, contact listeners, and body types | "check_scene" = audit hierarchy | "check_assets" = scan broken GUIDs | "check_viewport" = find out-of-bounds nodes | "capture_snapshot" = capture scene state snapshot | "diff_snapshot" = visual regression diff against snapshot | "list_snapshots" = list captured snapshots | "restore_snapshot" = restore scene to snapshot | "validate_json" = validate & auto-fix JSON'
+                            description: 'Validation action opcode: "check_physics" = audit colliders, contact listeners, and body types | "check_scene" = audit hierarchy | "check_assets" = scan broken GUIDs | "check_viewport" = find out-of-bounds nodes | "capture_snapshot" = capture scene state snapshot | "diff_snapshot" = compare the scene with a snapshot (hierarchy, transforms, sizes, component types) | "list_snapshots" = list captured snapshots | "validate_json" = validate & auto-fix JSON'
                         },
                         threshold: { type: 'number', default: 3000, description: 'Out-of-bounds pixel threshold for viewport check' },
+                        maxNodes: { type: 'number', description: 'check_viewport / check_scene / snapshots: how many nodes are read in full (default 500 for checks, 1000 for snapshots); the result says when the cap was hit' },
                         tag: { type: 'string', description: 'Label or tag for capture_snapshot' },
-                        snapshotId: { type: 'string', description: 'Target snapshot ID for diff_snapshot or restore_snapshot' },
+                        snapshotId: { type: 'string', description: 'Snapshot to compare against in diff_snapshot (default: the latest)' },
                         jsonString: { type: 'string', description: 'JSON string to validate/repair' },
                         target: { type: 'string', description: 'Target file or folder to audit for check_physics (default: "db://assets")' }
                     },
@@ -543,10 +554,10 @@ export class IntentDispatcher {
                             enum: ['get', 'set', 'reset', 'open_panel', 'list_categories', 'backup'],
                             description: 'Preferences action opcode: get/set one value, reset a category, open the Preferences panel, list categories, or export a backup'
                         },
-                        category: { type: 'string', description: 'Preference category = registered package name (e.g. "general", "engine", "builder"). For open_panel: the tab to show' },
+                        category: { type: 'string', description: 'get / set / reset: the name of a package that registers preferences (list_categories returns them with their keys). open_panel: the tab to show' },
                         key: { type: 'string', description: 'Preference key inside the category (dot path). Omit with "get" to read the whole category' },
                         value: { description: 'Preference value for set' },
-                        scope: { type: 'string', enum: ['global', 'local', 'default'], default: 'global', description: 'Preference scope' }
+                        scope: { type: 'string', enum: ['global', 'local', 'default'], description: 'get: omit for the value in effect; a scope reads only that level. set / reset: level to write (default global)' }
                     },
                     required: ['action']
                 }
@@ -847,7 +858,8 @@ export class IntentDispatcher {
                         isLazy: { type: 'boolean', description: 'Optional meta.userData.isLazy flag for create / register / update' },
                         isForceLazy: { type: 'boolean', description: 'Optional meta.userData.isForceLazy flag for create / register / update' },
                         overwrite: { type: 'boolean', default: false, description: 'For create: overwrite if target .pts file already exists' },
-                        dryRun: { type: 'boolean', default: false, description: 'Simulate create / update / verify without writing files to disk' }
+                        dryRun: { type: 'boolean', default: false, description: 'Simulate create / update / verify without writing files to disk' },
+                        all: { type: 'boolean', default: false, description: 'verify: check and fix EVERY .pts asset of the project (only without a target; never implied)' }
                     },
                     required: ['action']
                 }

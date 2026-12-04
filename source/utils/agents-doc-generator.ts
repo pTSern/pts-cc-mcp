@@ -120,7 +120,7 @@ ${buildToolTableRows()}
 * Use \`ui_builder(action="build_tree", parent="Canvas", tree={...})\` to construct complete UI hierarchies (Panels, Buttons, Labels, Sprites, ScrollViews) with auto-computed UITransforms and Widget constraints in a single atomic call.
 
 #### F. Timeline Keyframe Animation & FBX Slicing
-* Author \`.anim\` clips with property curves: \`anim_manage(action="clip_create", animPath="db://assets/anims/fade.anim", tracks=[...])\`.
+* Author \`.anim\` clips with property curves: \`anim_manage(action="clip_create", animPath="db://assets/anims/fade.anim", duration=1)\`.
 * Apply motion presets: \`anim_manage(action="clip_apply_preset", animPath="db://assets/anims/btn_pop.anim", presetName="bounce_pop")\`.
 * Slice multi-take FBX models: \`anim_manage(action="slice_fbx", fbxMetaPath="db://assets/models/char.fbx", animations=[...])\`.
 

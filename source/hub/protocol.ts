@@ -107,12 +107,28 @@ export interface EditorHubShutdownMessage {
     reason?: string;
 }
 
+/**
+ * "Exit so that I can start a Hub from my own code, but only if nobody else is using you."
+ * The Hub decides and shuts down in one step, and answers with `hub_shutdown_result`.
+ * Deliberately a message type of its own, not a flag on `hub_shutdown`: a Hub that predates it
+ * ignores an unknown type, whereas it would execute a flagged `hub_shutdown` unconditionally.
+ * Only sent to a Hub that advertises HUB_FEATURE_SHUTDOWN_IF_IDLE.
+ */
+export interface EditorHubShutdownIfIdleMessage {
+    type: 'hub_shutdown_if_idle';
+    reason?: string;
+}
+
 export type EditorToHubMessage =
     | EditorRegisterMessage
     | EditorToolsUpdatedMessage
     | EditorRpcResponseMessage
     | EditorPongMessage
-    | EditorHubShutdownMessage;
+    | EditorHubShutdownMessage
+    | EditorHubShutdownIfIdleMessage;
+
+/** Optional abilities a Hub lists in `registered.features` (older hubs send no list). */
+export const HUB_FEATURE_SHUTDOWN_IF_IDLE = 'shutdown_if_idle';
 
 export interface HubRegisteredMessage {
     type: 'registered';
@@ -122,6 +138,8 @@ export interface HubRegisteredMessage {
     hubVersion: string;
     /** Fingerprint of the hub code the daemon is running (optional: older hubs omit it). */
     hubBuildId?: string;
+    /** Optional abilities of this Hub, e.g. HUB_FEATURE_SHUTDOWN_IF_IDLE (older hubs omit it). */
+    features?: string[];
     baseUrl: string;
     scopedUrl: string;
     roster: ConnectedEditorSummary[];
@@ -153,12 +171,20 @@ export interface HubClosingMessage {
     reason?: string;
 }
 
+/** Answer to `hub_shutdown_if_idle`: accepted (the Hub is exiting now) or refused, with the reason. */
+export interface HubShutdownResultMessage {
+    type: 'hub_shutdown_result';
+    accepted: boolean;
+    reason?: string;
+}
+
 export type HubToEditorMessage =
     | HubRegisteredMessage
     | HubRosterUpdateMessage
     | HubRpcRequestMessage
     | HubPingMessage
-    | HubClosingMessage;
+    | HubClosingMessage
+    | HubShutdownResultMessage;
 
 /**
  * Canonical normalized path for cross-platform identity matching.

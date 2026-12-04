@@ -61,6 +61,9 @@ const MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024; // 64 MB cap
 // A session without an open server→client stream cannot be told apart from an abandoned one:
 // keep it long enough for a client that only POSTs once in a while (a work day), then reap it.
 const STREAMLESS_SESSION_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
+// Memory bound for clients that initialize a session per call and never DELETE it: an idle session
+// holds ~30 KB and is now kept for hours, so beyond this count the least recently used ones go first.
+const MAX_STREAMLESS_SESSIONS = 500;
 // Coalesce bursts of roster changes (several editors (re)connecting at once) into one notification
 const TOOL_LIST_CHANGED_DEBOUNCE_MS = 100;
 
@@ -76,6 +79,10 @@ export class HubDaemon {
     private httpServer: http.Server | null = null;
     private streamableSessions: Map<string, StreamableSession> = new Map();
     private sseSessions: Map<string, SseSession> = new Map();
+    // Every open editor pipe connection, registered or not yet
+    private editorConns: Set<NdjsonConnection<EditorToHubMessage, HubToEditorMessage>> = new Set();
+    // HTTP requests whose response has not completed yet
+    private activeHttpRequests: number = 0;
     private sessionCleanupTimer: NodeJS.Timeout | null = null;
     private heartbeatTimer: NodeJS.Timeout | null = null;
     private idleShutdownTimer: NodeJS.Timeout | null = null;
@@ -233,6 +240,7 @@ export class HubDaemon {
     private handleEditorSocket(socket: net.Socket): void {
         const conn = new NdjsonConnection<EditorToHubMessage, HubToEditorMessage>(socket);
         let registeredKey: string | null = null;
+        this.editorConns.add(conn);
 
         conn.onMessage((msg) => {
             if (!msg || typeof msg !== 'object') return;
@@ -268,10 +276,25 @@ export class HubDaemon {
                     this.shutdown(msg.reason || 'Requested via pipe');
                     break;
                 }
+                case 'hub_shutdown_if_idle': {
+                    // Decision and shutdown happen in this one synchronous step: nothing (a new client
+                    // session, another editor) can slip in between "nobody else uses me" and the exit.
+                    const refusal = this.getShutdownIfIdleRefusal(registeredKey, conn);
+                    if (refusal) {
+                        this.log('INFO', `Refused to make way for editor '${registeredKey || 'unregistered'}': ${refusal}`);
+                        conn.send({ type: 'hub_shutdown_result', accepted: false, reason: refusal });
+                    } else {
+                        this.log('INFO', `Making way for editor '${registeredKey}': ${msg.reason || 'stale Hub replacement'}`);
+                        conn.send({ type: 'hub_shutdown_result', accepted: true });
+                        this.shutdown(`Replaced by editor '${registeredKey}'`);
+                    }
+                    break;
+                }
             }
         });
 
         conn.onClose(() => {
+            this.editorConns.delete(conn);
             if (registeredKey) {
                 this.log('INFO', `Editor disconnected: '${registeredKey}'`);
                 this.router.unregisterEditor(registeredKey, conn);
@@ -283,8 +306,38 @@ export class HubDaemon {
         });
     }
 
+    /**
+     * Why this Hub may NOT exit to be replaced by the asking editor, or null when it may:
+     * the editor's code differs from this Hub's and nobody else is using the Hub right now
+     * (no other editor, connected or connecting; no MCP client session; nothing in flight).
+     */
+    private getShutdownIfIdleRefusal(
+        editorKey: string | null,
+        conn: NdjsonConnection<EditorToHubMessage, HubToEditorMessage>
+    ): string | null {
+        if (this.isShuttingDown) return 'Hub is already shutting down';
+        const editor = editorKey ? this.router.getEditor(editorKey) : undefined;
+        if (!editor || editor.conn !== conn) return 'requester is not a registered editor';
+        if (!editor.versionWarning) return 'Hub already runs the same code as this editor';
+
+        const otherEditors = this.router.getEditorCount() - 1;
+        if (otherEditors > 0) return `${otherEditors} other editor(s) connected`;
+        if (this.editorConns.size > 1) return 'another editor is connecting';
+
+        const sessions = this.getClientSessionCount();
+        if (sessions > 0) return `${sessions} MCP client session(s) open`;
+        const rpcs = this.router.getInFlightRpcCount();
+        if (rpcs > 0) return `${rpcs} tool call(s) in progress`;
+        if (this.activeHttpRequests > 0) return `${this.activeHttpRequests} HTTP request(s) in progress`;
+        return null;
+    }
+
     private async startHttpServer(): Promise<void> {
         this.httpServer = http.createServer((req, res) => {
+            this.activeHttpRequests++;
+            res.once('close', () => {
+                this.activeHttpRequests = Math.max(0, this.activeHttpRequests - 1);
+            });
             this.handleHttpRequest(req, res).catch((err) => {
                 this.log('ERROR', `Unhandled HTTP error: ${err?.message || err}`);
                 if (!res.headersSent) {
@@ -623,6 +676,19 @@ export class HubDaemon {
     }
 
     private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+        // A request that still arrives on a kept-alive connection while the Hub is exiting must not
+        // open a session that dies a moment later: tell the client to come back instead.
+        if (this.isShuttingDown) {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Connection': 'close', 'Retry-After': '1' });
+            res.end(JSON.stringify({
+                error: 'Hub is shutting down; retry in a moment',
+                mode: 'hub',
+                engineFamily: this.opts.engineFamily,
+                shuttingDown: true
+            }));
+            return;
+        }
+
         const hostHeader = req.headers['host'];
         if (!this.isAllowedHostHeader(hostHeader)) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -1019,6 +1085,7 @@ export class HubDaemon {
                             openStreams: 0,
                             lastActive: Date.now()
                         });
+                        this.evictExcessStreamlessSessions();
                         // A live client session keeps the Hub up even with no editor connected
                         this.refreshIdleShutdownTimer();
                     }
@@ -1278,6 +1345,22 @@ export class HubDaemon {
             Promise.resolve().then(() => session.transport.close()).catch(() => {});
         }
         this.refreshIdleShutdownTimer();
+    }
+
+    /**
+     * Keep at most MAX_STREAMLESS_SESSIONS sessions that have no open stream, dropping the least
+     * recently used first. Sessions with an open stream are never touched.
+     */
+    private evictExcessStreamlessSessions(): void {
+        const streamless = Array.from(this.streamableSessions.entries()).filter(([, s]) => s.openStreams <= 0);
+        const excess = streamless.length - MAX_STREAMLESS_SESSIONS;
+        if (excess <= 0) return;
+        streamless.sort((a, b) => a[1].lastActive - b[1].lastActive);
+        for (const [id, session] of streamless.slice(0, excess)) {
+            this.streamableSessions.delete(id);
+            Promise.resolve().then(() => session.transport.close()).catch(() => {});
+        }
+        this.log('WARN', `Dropped ${excess} least recently used MCP session(s) without a stream (limit ${MAX_STREAMLESS_SESSIONS}).`);
     }
 
     private getClientSessionCount(): number {

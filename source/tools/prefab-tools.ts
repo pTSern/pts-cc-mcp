@@ -4,6 +4,8 @@ import { PrefabHeadlessTools } from './prefab-headless-tools';
 
 /** A modal dialog in the editor holds a request open for ever: stop waiting for an answer after this long. */
 const EDITOR_REQUEST_TIMEOUT_MS = 30000;
+/** scene:apply-prefab answers only after the scene reloaded; the prefab file is written well before that. */
+const APPLY_PREFAB_TIMEOUT_MS = 15000;
 /** Time given to the editor to report the edit mode that a switch was supposed to produce. */
 const MODE_SETTLE_TIMEOUT_MS = 5000;
 /** Most undo steps taken when unsaved prefab edits are discarded. */
@@ -436,7 +438,7 @@ export class PrefabTools implements ToolExecutor {
                 data: {
                     prefabPath: url,
                     prefabUuid: assetInfo.uuid,
-                    prefabName,
+                    prefabName: (url.split('/').pop() || prefabName).replace(/[.]prefab$/i, ''),
                     sourceNodeUuid: args.nodeUuid,
                     nodeUuid: linked ? instanceUuid : null,
                     instanceNodeUuids,
@@ -674,8 +676,15 @@ export class PrefabTools implements ToolExecutor {
                     position: dump.position && dump.position.value
                 }
             };
-            if (positionWarning) {
-                result.warning = positionWarning;
+            const actualParent = result.data.parentUuid;
+            const notes: string[] = [];
+            if (positionWarning) notes.push(positionWarning);
+            if (actualParent && actualParent !== parentUuid) {
+                // The editor puts a UI prefab under a Canvas and creates one when the parent has none
+                notes.push(`The editor placed the instance under another node (${actualParent}), not directly under the requested parent: a UI prefab needs a Canvas above it.`);
+            }
+            if (notes.length > 0) {
+                result.warning = notes.join(' ');
             }
             return result;
         } catch (error) {
@@ -722,12 +731,13 @@ export class PrefabTools implements ToolExecutor {
 
             switch (action) {
                 case 'create':
-                    if (!args.nodeUuid || !args.prefabName || !args.savePath) {
-                        return { success: false, error: 'nodeUuid, prefabName, savePath required for create' };
+                    if (!args.nodeUuid || !args.savePath) {
+                        return { success: false, error: 'nodeUuid and savePath (db:// URL of the new .prefab) required for create' };
                     }
                     return await this.createPrefab({
                         nodeUuid: args.nodeUuid,
-                        prefabName: args.prefabName,
+                        // only used when savePath is a folder; a savePath ending in .prefab carries the name
+                        prefabName: args.prefabName || args.name,
                         savePath: args.savePath,
                         overwrite: args.overwrite
                     });
@@ -868,8 +878,6 @@ export class PrefabTools implements ToolExecutor {
                 };
             }
 
-            // Read file using Node.js fs
-            const fs = require('fs');
             try {
                 const content = fs.readFileSync(diskPath, 'utf8');
                 const prefabData = JSON.parse(content);
@@ -1071,7 +1079,7 @@ export class PrefabTools implements ToolExecutor {
             // file having been written again.
             let unanswered = '';
             try {
-                await this.withTimeout(this.sceneRequest('apply-prefab', nodeUuid), 'scene:apply-prefab');
+                await this.withTimeout(this.sceneRequest('apply-prefab', nodeUuid), 'scene:apply-prefab', APPLY_PREFAB_TIMEOUT_MS);
             } catch (error) {
                 if (!(error instanceof EditorTimeoutError)) {
                     throw error;
@@ -1103,8 +1111,13 @@ export class PrefabTools implements ToolExecutor {
 
     // ---- Prefab edit mode ----------------------------------------------------------------------------------
 
+    /** Cleared in place: callers keep a reference to the session object. */
     private forgetSession(): void {
-        PrefabTools.activeSession = { previousSceneUrl: null, previousSceneUuid: null, editingPrefabPath: null, editingPrefabUuid: null };
+        const session = PrefabTools.activeSession;
+        session.previousSceneUrl = null;
+        session.previousSceneUuid = null;
+        session.editingPrefabPath = null;
+        session.editingPrefabUuid = null;
     }
 
     /** Open a prefab for editing. Succeeds only when the editor reports that it is editing that prefab. */
@@ -1306,11 +1319,19 @@ export class PrefabTools implements ToolExecutor {
                     return { success: false, error: `Cannot exit prefab edit mode: the editor is in "${state.mode || 'unknown'}" mode.` };
                 }
                 this.forgetSession();
-                return {
+                const notEditing: ToolResponse = {
                     success: true,
                     message: 'The editor is already in scene mode: there is no prefab to leave',
                     data: { status: 'scene', mode: state.mode, sceneUuid: state.sceneUuid, wasEditingPrefab: false }
                 };
+                if (options.scenePath) {
+                    // Opening a scene is not part of leaving a prefab that is not open
+                    const requested = await this.assetRequest('query-asset-info', options.scenePath);
+                    if (!requested || requested.uuid !== state.sceneUuid) {
+                        notEditing.warning = `${options.scenePath} was not opened: exit only returns from prefab edit mode. Use scene_manage to open a scene.`;
+                    }
+                }
+                return notEditing;
             }
             const prefabUuid = state.sceneUuid;
             const prefabInfo = prefabUuid ? await this.assetRequest('query-asset-info', prefabUuid) : null;
@@ -1359,21 +1380,24 @@ export class PrefabTools implements ToolExecutor {
             const closeAnswer = await this.withTimeout(this.sceneRequest('close-scene'), 'scene:close-scene');
             let after = await this.waitForEditState(s => !(s.mode === MODE_PREFAB && s.sceneUuid === prefabUuid));
 
-            // 3. The scene to bring to the front: the one asked for; else, only where the editor did not return to it
-            //    by itself (with scene tabs, closing a tab focuses its neighbour), the one that was open before
-            //    "enter". Never a guessed one.
+            // 3. The scene to bring to the front: the one asked for by name. Without scene tabs the editor has by now
+            //    returned to the scene that was open before the prefab. With scene tabs, closing a tab focuses its
+            //    neighbour, so the scene remembered by "enter" is brought back. Never a guessed one.
             const multi = await this.isMultiSceneMode();
             const session = PrefabTools.activeSession;
             let wanted: any = requestedScene;
-            if (!wanted && (multi || !after.reached) && session.editingPrefabUuid === prefabUuid && session.previousSceneUuid) {
+            if (!wanted && multi && session.editingPrefabUuid === prefabUuid && session.previousSceneUuid) {
                 wanted = await this.assetRequest('query-asset-info', session.previousSceneUuid);
             }
-            if (!after.reached && !wanted) {
+            // With scene tabs the editor does not close the last open tab: it can only be left for a known scene
+            const tabLeftOpen = !after.reached;
+            if (tabLeftOpen && !(multi && wanted)) {
                 return {
                     success: false,
-                    error: `The editor did not close ${prefabLabel} (scene:close-scene answered ${JSON.stringify(closeAnswer ?? null)}; ` +
-                        'with scene tabs the last open tab cannot be closed) and no previous scene is remembered. ' +
-                        'Pass scenePath to say which scene to open.',
+                    error: `The editor did not close ${prefabLabel} (scene:close-scene answered ${JSON.stringify(closeAnswer ?? null)}).` +
+                        (multi
+                            ? ' With scene tabs the last open tab cannot be closed, and no previous scene is remembered: pass scenePath to say which scene to open.'
+                            : ''),
                     data: stillEditing
                 };
             }
@@ -1399,11 +1423,21 @@ export class PrefabTools implements ToolExecutor {
                 }
             }
 
+            let warning = '';
+            if (tabLeftOpen) {
+                // Another tab has the focus now, so the prefab tab (which has no unsaved change) can be closed
+                await this.withTimeout(this.sceneRequest('multi-close-scene', prefabUuid), 'scene:multi-close-scene');
+                const tabs = await this.sceneRequest('multi-scene-query');
+                if (Array.isArray(tabs) && tabs.some((tab: any) => tab && tab.uuid === prefabUuid)) {
+                    warning = `${prefabLabel} is no longer being edited, but its tab is still open in the editor.`;
+                }
+            }
+
             this.forgetSession();
             const current = after.state;
             const currentInfo = current.sceneUuid ? await this.assetRequest('query-asset-info', current.sceneUuid) : null;
             const inScene = current.mode === MODE_GENERAL;
-            return {
+            const result: ToolResponse = {
                 success: true,
                 message: inScene
                     ? 'Left prefab edit mode'
@@ -1418,6 +1452,10 @@ export class PrefabTools implements ToolExecutor {
                     discardedUndoSteps
                 }
             };
+            if (warning) {
+                result.warning = warning;
+            }
+            return result;
         } catch (error) {
             return { success: false, error: `Failed to exit prefab edit mode: ${this.errorText(error)}` };
         }

@@ -12,6 +12,7 @@ import {
     EditorToolsUpdatedMessage,
     EngineFamily,
     formatDisplayPath,
+    HUB_FEATURE_SHUTDOWN_IF_IDLE,
     HubRpcMethod,
     HubToEditorMessage,
     normalizeProjectPath,
@@ -85,6 +86,10 @@ export class HubRouter {
 
     public getEditorCount(): number {
         return this.editors.size;
+    }
+
+    public getEditor(editorKey: string): RegisteredEditor | undefined {
+        return this.editors.get(editorKey);
     }
 
     public getInFlightRpcCount(): number {
@@ -210,6 +215,7 @@ export class HubRouter {
             hubPort: this.hubPort,
             hubVersion: this.hubVersion,
             hubBuildId: this.hubBuildId,
+            features: [HUB_FEATURE_SHUTDOWN_IF_IDLE],
             baseUrl,
             scopedUrl,
             roster: this.getRoster()

@@ -249,7 +249,7 @@ export class AnimationTools implements ToolExecutor {
             case 'clip_remove_event':
                 return await this.removeEvent(args?.animPath, args);
             case 'clip_apply_preset':
-                return await this.applyPreset(args?.animPath, args?.presetName, args);
+                return await this.applyPreset(args?.animPath, args?.presetName || args?.preset, args);
             case 'slice_fbx':
                 return await this.sliceFbx(args?.fbxMetaPath || args?.fbxPath || args?.animPath, args?.animations || args?.takes, args);
             default:
@@ -270,7 +270,10 @@ export class AnimationTools implements ToolExecutor {
                 if (info && info.file && fs.existsSync(info.file)) {
                     return info.file;
                 }
-            } catch {}
+            } catch (err: any) {
+                // Not fatal: the path is resolved on disk below, and callers report "file not found" when that fails too.
+                console.warn(`[AnimationTools] asset-db lookup of "${assetPath}" failed, resolving on disk instead:`, err?.message || err);
+            }
         }
 
         // Direct filesystem path
@@ -382,6 +385,17 @@ export class AnimationTools implements ToolExecutor {
     /** Writes the clip and reads it back, so results describe what is really on disk. */
     private writeClipFile(filePath: string, data: any[]): any[] {
         fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+        // Tell the asset database, or the editor keeps playing the copy it imported before this edit.
+        // Not awaited: the file is the result; the reimport follows on its own.
+        try {
+            if (typeof Editor !== 'undefined' && Editor?.Message?.request) {
+                Promise.resolve(Editor.Message.request('asset-db', 'query-url', filePath))
+                    .then((url: any) => (typeof url === 'string' && url ? Editor.Message.request('asset-db', 'refresh-asset', url) : undefined))
+                    .catch(() => undefined);
+            }
+        } catch {
+            // no editor: nothing to refresh
+        }
         return this.readClipFile(filePath);
     }
 
@@ -1248,15 +1262,15 @@ export class AnimationTools implements ToolExecutor {
      * Apply a pre-designed motion preset to an AnimationClip
      */
     public async applyPreset(animPath: string, presetName: string, options: any): Promise<ToolResponse> {
-        // Keyframes of each preset (same values as before; fade_in / fade_out are scale based)
-        const presets: Record<string, Array<{ property: string; time: number; value: number[]; interpolationMode?: string }>> = {
+        // Keyframes of each preset. A fade animates opacity (cc.UIOpacity on the animated node), not scale.
+        const presets: Record<string, Array<{ property: string; time: number; value: number | number[]; interpolationMode?: string }>> = {
             fade_in: [
-                { property: 'scale', time: 0, value: [0, 0, 1] },
-                { property: 'scale', time: 0.3, value: [1, 1, 1], interpolationMode: 'CUBIC' }
+                { property: 'opacity', time: 0, value: 0 },
+                { property: 'opacity', time: 0.3, value: 255, interpolationMode: 'LINEAR' }
             ],
             fade_out: [
-                { property: 'scale', time: 0, value: [1, 1, 1] },
-                { property: 'scale', time: 0.3, value: [0, 0, 1], interpolationMode: 'CUBIC' }
+                { property: 'opacity', time: 0, value: 255 },
+                { property: 'opacity', time: 0.3, value: 0, interpolationMode: 'LINEAR' }
             ],
             bounce_pop: [
                 { property: 'scale', time: 0, value: [0, 0, 1] },
@@ -1325,7 +1339,10 @@ export class AnimationTools implements ToolExecutor {
         return {
             success: true,
             message: `Applied "${presetName}" motion preset to ${path.basename(filePath)} (${applied} keyframes)`,
-            data: { preset: presetName, nodePath: nodePath || '(root)', appliedKeyframes: applied, createdClip }
+            data: { preset: presetName, nodePath: nodePath || '(root)', appliedKeyframes: applied, createdClip },
+            ...(presetName.startsWith('fade_')
+                ? { warning: 'A fade animates cc.UIOpacity.opacity: the animated node needs a cc.UIOpacity component, otherwise the track has nothing to drive.' }
+                : {})
         };
     }
 

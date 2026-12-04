@@ -771,10 +771,16 @@ function splitPath(p: string): string[] {
     return String(p).split('/').filter(s => s.length > 0);
 }
 
+/** The children the hierarchy panel shows. A hidden wrapper (prefab-edit mode) is looked through, not skipped. */
 function visibleChildren(node: any): any[] {
     const cc = require('cc');
     const hidden = cc.CCObject.Flags.HideInHierarchy;
-    return (node.children || []).filter((c: any) => !(c._objFlags & hidden));
+    const out: any[] = [];
+    for (const child of node.children || []) {
+        if ((child._objFlags & hidden) || child.name === 'should_hide_in_hierarchy') out.push(...visibleChildren(child));
+        else out.push(child);
+    }
+    return out;
 }
 
 function findNodeByPath(pathStr: string): any {
@@ -807,8 +813,9 @@ function getHierarchyPathOf(node: any): string {
     const cc = require('cc');
     const names: string[] = [];
     let current = node;
+    const hidden = cc.CCObject.Flags.HideInHierarchy;
     while (current && !(current instanceof cc.Scene)) {
-        names.unshift(current.name);
+        if (!(current._objFlags & hidden) && current.name !== 'should_hide_in_hierarchy') names.unshift(current.name);
         current = current.parent;
     }
     return names.join('/');

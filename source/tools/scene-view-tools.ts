@@ -1,4 +1,5 @@
 import { ToolDefinition, ToolResponse, ToolExecutor } from '../types';
+import { walkNodeTree } from '../utils/dump-utils';
 import { EditorUiManager } from '../utils/editor-ui-manager';
 
 export class SceneViewTools implements ToolExecutor {
@@ -276,15 +277,10 @@ export class SceneViewTools implements ToolExecutor {
                 const tree: any = await Editor.Message.request('scene', 'query-node-tree');
                 const byPath = new Map<string, string[]>();
                 const known = new Set<string>();
-                const walk = (node: any, parentPath: string, isRoot: boolean) => {
-                    const nodePath = isRoot ? '' : (parentPath ? `${parentPath}/${node.name}` : node.name);
-                    if (!isRoot) {
-                        known.add(node.uuid);
-                        byPath.set(nodePath, [...(byPath.get(nodePath) || []), node.uuid]);
-                    }
-                    for (const child of node.children || []) walk(child, nodePath, false);
-                };
-                if (tree) walk(tree, '', true);
+                walkNodeTree(tree, (node, nodePath) => {
+                    known.add(node.uuid);
+                    byPath.set(nodePath, [...(byPath.get(nodePath) || []), node.uuid]);
+                });
 
                 for (const uuid of wantedUuids) {
                     if (known.has(uuid)) uuidsToSelect.push(uuid);

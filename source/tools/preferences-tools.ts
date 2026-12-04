@@ -17,13 +17,13 @@ export class PreferencesTools implements ToolExecutor {
                         // For open_panel action
                         tab: {
                             type: 'string',
-                            enum: ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder'],
+                            
                             description: 'Preferences tab to display (open_panel action). Available tabs: "general" (basic settings), "external-tools" (editor tools), "data-editor" (data editing), "laboratory" (experimental features), "extensions" (plugins), "preview" (preview settings), "console" (console config), "native" (native build), "builder" (build settings).'
                         },
                         // For get_config/set_config/reset_config actions
                         category: {
                             type: 'string',
-                            enum: ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder'],
+                            
                             description: 'Configuration category (REQUIRED for get_config/set_config/reset_config). Categories match preferences tabs. "general" = basic editor settings, "external-tools" = tool integration, "data-editor" = data editing preferences. Default: general for common settings.',
                             default: 'general'
                         },
@@ -66,7 +66,7 @@ export class PreferencesTools implements ToolExecutor {
                             type: 'array',
                             items: {
                                 type: 'string',
-                                enum: ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder']
+                                description: 'Package names that register preferences (see list_categories)'
                             },
                             description: 'Specific categories to include (get_all action only). If not specified, all categories are included.'
                         },
@@ -100,7 +100,7 @@ export class PreferencesTools implements ToolExecutor {
                             type: 'array',
                             items: {
                                 type: 'string',
-                                enum: ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder']
+                                description: 'Package names that register preferences (see list_categories)'
                             },
                             description: 'Categories to export (export action only). If not specified, all categories are exported.'
                         },
@@ -201,7 +201,7 @@ export class PreferencesTools implements ToolExecutor {
         }
     }
 
-    private async getPreferencesConfig(category: string, path?: string, scope: string = 'global'): Promise<ToolResponse> {
+    private async getPreferencesConfig(category: string, path?: string, scope?: string): Promise<ToolResponse> {
         // Validate category parameter
         if (!category || typeof category !== 'string' || category.trim().length === 0) {
             return {
@@ -212,14 +212,16 @@ export class PreferencesTools implements ToolExecutor {
 
         const trimmedCategory = category.trim();
         const key = path && typeof path === 'string' && path.trim().length > 0 ? path.trim() : undefined;
-        const requestArgs = [trimmedCategory, key, scope];
+        // No scope = the value in effect (default, then global, then local). A scope reads that level only,
+        // which is empty for every setting the user never changed.
+        const requestArgs = scope ? [trimmedCategory, key, scope] : [trimmedCategory, key];
 
         try {
             const config = await (Editor.Message.request as any)('preferences', 'query-config', ...requestArgs);
             if (config === undefined || config === null) {
                 return {
                     success: false,
-                    error: `No preference found for category "${trimmedCategory}"${key ? ` and key "${key}"` : ''}. A category is the name of a registered package (e.g. "general", "engine", "builder").`
+                    error: `No preference found for category "${trimmedCategory}"${key ? ` and key "${key}"` : ''}. Categories are the packages that register preferences: ${this.getPreferencePackages().map(pkg => pkg.name).join(', ') || '(none found)'}. Use list_categories to see their keys.`
                 };
             }
             return {
@@ -228,7 +230,7 @@ export class PreferencesTools implements ToolExecutor {
                 data: {
                     category: trimmedCategory,
                     path: path ? path.trim() : undefined,
-                    scope,
+                    scope: scope || 'effective',
                     config
                 }
             };
@@ -327,18 +329,30 @@ export class PreferencesTools implements ToolExecutor {
         }
     }
 
+    /**
+     * The packages that register preferences in this editor, with the keys each one declares.
+     * The editor answers `query-config` only for these names (the tab titles of the Preferences panel,
+     * such as "General" or "Laboratory", are not categories).
+     */
+    private getPreferencePackages(): Array<{ name: string; title: string; keys: string[] }> {
+        const packages: any[] = (typeof Editor !== 'undefined' && Editor.Package && typeof Editor.Package.getPackages === 'function')
+            ? (Editor.Package.getPackages({ enable: true }) || [])
+            : [];
+        const out: Array<{ name: string; title: string; keys: string[] }> = [];
+        for (const pkg of packages) {
+            const contribution = pkg?.info?.contributions?.preferences;
+            if (!pkg || pkg.invalid || !contribution) continue;
+            const keys = [
+                ...Object.keys(contribution.properties || {}),
+                ...(Array.isArray(contribution.laboratory) ? contribution.laboratory : [])
+            ].map(String);
+            out.push({ name: String(pkg.name), title: String(pkg.info.title || pkg.name), keys });
+        }
+        return out.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
     private async getAllPreferences(scope: string = 'global', categories?: string[]): Promise<ToolResponse> {
-        const availableCategories = [
-            'general',
-            'external-tools',
-            'data-editor',
-            'laboratory',
-            'extensions',
-            'preview',
-            'console',
-            'native',
-            'builder'
-        ];
+        const availableCategories = this.getPreferencePackages().map(pkg => pkg.name);
 
         // Use specified categories or all available ones
         const categoriesToQuery = categories || availableCategories;
@@ -383,25 +397,14 @@ export class PreferencesTools implements ToolExecutor {
     }
 
     private async listPreferencesCategories(): Promise<ToolResponse> {
-        const categories = [
-            { name: 'general', description: 'General editor settings and UI preferences' },
-            { name: 'external-tools', description: 'External tool integrations and paths' },
-            { name: 'data-editor', description: 'Data editor configurations and templates' },
-            { name: 'laboratory', description: 'Experimental features and beta functionality' },
-            { name: 'extensions', description: 'Extension manager and plugin settings' },
-            { name: 'preview', description: 'Game preview and simulator settings' },
-            { name: 'console', description: 'Console panel display and logging options' },
-            { name: 'native', description: 'Native platform build configurations' },
-            { name: 'builder', description: 'Build system and compilation settings' }
-        ];
-
+        const categories = this.getPreferencePackages();
         return {
             success: true,
-            message: `✅ Listed ${categories.length} available preference categories`,
+            message: `✅ ${categories.length} package(s) register preferences`,
             data: {
                 categories,
                 totalCount: categories.length,
-                usage: 'Use these category names with preferences_manage or preferences_query tools'
+                usage: 'Pass a name as "category" and one of its keys as "key" to preferences_manage get / set'
             }
         };
     }
@@ -512,7 +515,7 @@ export class PreferencesTools implements ToolExecutor {
                     };
                 }
 
-                const validCategories = ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder'];
+                const validCategories = this.getPreferencePackages().map(pkg => pkg.name);
                 const invalidCategories = categories.filter(cat => !validCategories.includes(cat));
                 if (invalidCategories.length > 0) {
                     return {
@@ -648,7 +651,7 @@ export class PreferencesTools implements ToolExecutor {
                     }
 
                     // Validate category names
-                    const validCategories = ['general', 'external-tools', 'data-editor', 'laboratory', 'extensions', 'preview', 'console', 'native', 'builder'];
+                    const validCategories = this.getPreferencePackages().map(pkg => pkg.name);
                     const invalidCategories = Object.keys(backupData.preferences).filter(cat => !validCategories.includes(cat));
                     if (invalidCategories.length > 0) {
                         validation.warnings.push(`Unknown categories found: ${invalidCategories.join(', ')}`);

@@ -1083,12 +1083,35 @@ export class ComponentTools implements ToolExecutor {
         const { nodeUuid, componentType, property, propertyType, value } = args;
 
         try {
-            console.log(`[ComponentTools] Setting ${componentType}.${property} (type: ${propertyType}) = ${JSON.stringify(value)} on node ${nodeUuid}`);
 
             // Step 0: Check if it is a node property, redirect to corresponding node method if so
             const nodeRedirectResult = await this.checkAndRedirectNodeProperties(args);
             if (nodeRedirectResult) {
                 return nodeRedirectResult;
+            }
+
+            // Lists (nodeArray, colorArray, numberArray, stringArray, asset lists ...) are set in the scene process,
+            // which knows the element type of the property. A hand-built dump for a list is easy to get wrong.
+            if (typeof propertyType === 'string' && /array$/i.test(propertyType)) {
+                if (!Array.isArray(value)) {
+                    return { success: false, error: `propertyType "${propertyType}" needs an array value` };
+                }
+                const resolved = await AssetResolver.resolvePropertiesDeep({ [property]: value });
+                const result: any = await callSceneOp('updateComponent', [nodeUuid, componentType, resolved, { componentIndex: args.componentIndex }]);
+                if (!result || result.success !== true) {
+                    return result || { success: false, error: 'No response from the scene process' };
+                }
+                return {
+                    success: true,
+                    message: `Successfully set ${componentType}.${property} (${value.length} item(s))`,
+                    data: {
+                        nodeUuid,
+                        componentType,
+                        property,
+                        actualValue: result.data?.values?.[String(property).split('.')[0]],
+                        changeVerified: true
+                    }
+                };
             }
 
             // Step 1: Get component info using the same method as getComponents
@@ -1130,7 +1153,6 @@ export class ComponentTools implements ToolExecutor {
             // Step 3: Automatically detect and convert property value
             let propertyInfo;
             try {
-                console.log(`[ComponentTools] Analyzing property: ${property}`);
                 propertyInfo = this.analyzeProperty(targetComponent, property);
             } catch (analyzeError: any) {
                 console.error(`[ComponentTools] Error in analyzeProperty:`, analyzeError);
@@ -1328,9 +1350,6 @@ export class ComponentTools implements ToolExecutor {
                         throw new Error(`Unsupported property type: ${finalPropertyType}`);
                 }
                 
-                console.log(`[ComponentTools] Converting value: ${JSON.stringify(value)} -> ${JSON.stringify(processedValue)} (type: ${finalPropertyType})`);
-                console.log(`[ComponentTools] Property analysis result: propertyInfo.type="${propertyInfo.type}", propertyType="${finalPropertyType}"`);
-                console.log(`[ComponentTools] Will use color special handling: ${finalPropertyType === 'color' && processedValue && typeof processedValue === 'object'}`);
                 
                 // Actual expected value for verification (special handling needed for component references)
                 let actualExpectedValue = processedValue;
@@ -1368,12 +1387,6 @@ export class ComponentTools implements ToolExecutor {
                 if (finalPropertyType === 'asset' || finalPropertyType === 'spriteFrame' || finalPropertyType === 'prefab' || 
                     (propertyInfo.type === 'asset' && finalPropertyType === 'string')) {
                     
-                    console.log(`[ComponentTools] Setting asset reference:`, {
-                        value: processedValue,
-                        property: property,
-                        propertyType: finalPropertyType,
-                        path: propertyPath
-                    });
                     
                     // Determine asset type based on property name
                     let assetType = 'cc.SpriteFrame'; // default
@@ -1445,7 +1458,6 @@ export class ComponentTools implements ToolExecutor {
                         a: processedValue.a !== undefined ? Math.min(255, Math.max(0, Number(processedValue.a))) : 255
                     };
                     
-                    console.log(`[ComponentTools] Setting color value:`, colorValue);
                     
                     await this.requestSetProperty({
                         uuid: nodeUuid,
@@ -1503,7 +1515,6 @@ export class ComponentTools implements ToolExecutor {
                     });
                 } else if (propertyType === 'node' && processedValue && typeof processedValue === 'object' && 'uuid' in processedValue) {
                     // Special handling for node references
-                    console.log(`[ComponentTools] Setting node reference with UUID: ${processedValue.uuid}`);
                     await this.requestSetProperty({
                         uuid: nodeUuid,
                         path: propertyPath,
@@ -1515,7 +1526,6 @@ export class ComponentTools implements ToolExecutor {
                 } else if (propertyType === 'component' && typeof processedValue === 'string') {
                     // Special handling for component references: find component __id__ via node UUID
                     const targetNodeUuid = processedValue;
-                    console.log(`[ComponentTools] Setting component reference - finding component on node: ${targetNodeUuid}`);
                     
                     // Get expected component type from current component's property metadata
                     let expectedComponentType = '';
@@ -1549,7 +1559,6 @@ export class ComponentTools implements ToolExecutor {
                         throw new Error(`Unable to determine required component type for property '${property}' on component '${componentType}'. Property metadata may not contain type information.`);
                     }
                     
-                    console.log(`[ComponentTools] Detected required component type: ${expectedComponentType} for property: ${property}`);
                     
                     try {
                         // Get component info of target node
@@ -1559,10 +1568,8 @@ export class ComponentTools implements ToolExecutor {
                         }
                         
                         // Print component overview of target node
-                        console.log(`[ComponentTools] Target node ${targetNodeUuid} has ${targetNodeData.__comps__.length} components:`);
                         targetNodeData.__comps__.forEach((comp: any, index: number) => {
                             const sceneId = comp.value && comp.value.uuid && comp.value.uuid.value ? comp.value.uuid.value : 'unknown';
-                            console.log(`[ComponentTools] Component ${index}: ${comp.type} (scene_id: ${sceneId})`);
                         });
                         
                         // Find matching component
@@ -1571,27 +1578,17 @@ export class ComponentTools implements ToolExecutor {
                         
                         // Find component of specified type in target node's _components array
                         // Note: indices in __comps__ and _components correspond to each other
-                        console.log(`[ComponentTools] Searching for component type: ${expectedComponentType}`);
                         
                         for (let i = 0; i < targetNodeData.__comps__.length; i++) {
                             const comp = targetNodeData.__comps__[i] as any;
-                            console.log(`[ComponentTools] Checking component ${i}: type=${comp.type}, target=${expectedComponentType}`);
                             
                             if (compMatches(comp, expectedComponentType)) {
                                 targetComponent = comp;
-                                console.log(`[ComponentTools] Found matching component at index ${i}: ${comp.type}`);
                                 
                                 // Get component ID in scene from component's value.uuid.value
                                 if (comp.value && comp.value.uuid && comp.value.uuid.value) {
                                     componentId = comp.value.uuid.value;
-                                    console.log(`[ComponentTools] Got componentId from comp.value.uuid.value: ${componentId}`);
                                 } else {
-                                    console.log(`[ComponentTools] Component structure:`, {
-                                        hasValue: !!comp.value,
-                                        hasUuid: !!(comp.value && comp.value.uuid),
-                                        hasUuidValue: !!(comp.value && comp.value.uuid && comp.value.uuid.value),
-                                        uuidStructure: comp.value ? comp.value.uuid : 'No value'
-                                    });
                                     throw new Error(`Unable to extract component ID from component structure`);
                                 }
                                 
@@ -1612,7 +1609,6 @@ export class ComponentTools implements ToolExecutor {
                             throw new Error(`Component type '${expectedComponentType}' not found on node ${targetNodeUuid}. Available components: ${availableComponents.join(', ')}`);
                         }
                         
-                        console.log(`[ComponentTools] Found component ${expectedComponentType} with scene ID: ${componentId} on node ${targetNodeUuid}`);
                         
                         // Update expected value to actual component ID object format for subsequent verification
                         if (componentId) {
@@ -1636,7 +1632,6 @@ export class ComponentTools implements ToolExecutor {
                     }
                 } else if (propertyType === 'nodeArray' && Array.isArray(processedValue)) {
                     // Special handling for node arrays - preserve preprocessed format
-                    console.log(`[ComponentTools] Setting node array:`, processedValue);
                     
                     await this.requestSetProperty({
                         uuid: nodeUuid,
@@ -2019,7 +2014,6 @@ export class ComponentTools implements ToolExecutor {
     private smartConvertValue(inputValue: any, propertyInfo: any): any {
         const { type, originalValue } = propertyInfo;
         
-        console.log(`[smartConvertValue] Converting ${JSON.stringify(inputValue)} to type: ${type}`);
         
         switch (type) {
             case 'string':
@@ -2154,35 +2148,23 @@ export class ComponentTools implements ToolExecutor {
     }
 
     private async verifyPropertyChange(nodeUuid: string, componentType: string, property: string, originalValue: any, expectedValue: any): Promise<{ verified: boolean; actualValue: any; fullData: any }> {
-        console.log(`[verifyPropertyChange] Starting verification for ${componentType}.${property}`);
-        console.log(`[verifyPropertyChange] Expected value:`, JSON.stringify(expectedValue));
-        console.log(`[verifyPropertyChange] Original value:`, JSON.stringify(originalValue));
         
         try {
             // Re-fetch component info for verification
-            console.log(`[verifyPropertyChange] Calling getComponentInfo...`);
             const componentInfo = await this.getComponentInfo(nodeUuid, componentType);
-            console.log(`[verifyPropertyChange] getComponentInfo success:`, componentInfo.success);
             
             const allComponents = await this.getComponents(nodeUuid);
-            console.log(`[verifyPropertyChange] getComponents success:`, allComponents.success);
             
             if (componentInfo.success && componentInfo.data) {
-                console.log(`[verifyPropertyChange] Component data available, extracting property '${property}'`);
                 const allPropertyNames = Object.keys(componentInfo.data.properties || {});
-                console.log(`[verifyPropertyChange] Available properties:`, allPropertyNames);
                 const propertyData = componentInfo.data.properties?.[property];
-                console.log(`[verifyPropertyChange] Raw property data for '${property}':`, JSON.stringify(propertyData));
                 
                 // Extract actual value from property data
                 let actualValue = propertyData;
-                console.log(`[verifyPropertyChange] Initial actualValue:`, JSON.stringify(actualValue));
                 
                 if (propertyData && typeof propertyData === 'object' && 'value' in propertyData) {
                     actualValue = propertyData.value;
-                    console.log(`[verifyPropertyChange] Extracted actualValue from .value:`, JSON.stringify(actualValue));
                 } else {
-                    console.log(`[verifyPropertyChange] No .value property found, using raw data`);
                 }
                 
                 // Fixed verification logic: check whether actual value matches expected value
@@ -2194,41 +2176,25 @@ export class ComponentTools implements ToolExecutor {
                     const expectedUuid = expectedValue.uuid || '';
                     verified = actualUuid === expectedUuid && expectedUuid !== '';
                     
-                    console.log(`[verifyPropertyChange] Reference comparison:`);
-                    console.log(`  - Expected UUID: "${expectedUuid}"`);
-                    console.log(`  - Actual UUID: "${actualUuid}"`);
-                    console.log(`  - UUID match: ${actualUuid === expectedUuid}`);
-                    console.log(`  - UUID not empty: ${expectedUuid !== ''}`);
-                    console.log(`  - Final verified: ${verified}`);
                 } else {
                     // For other types, compare values directly
-                    console.log(`[verifyPropertyChange] Value comparison:`);
-                    console.log(`  - Expected type: ${typeof expectedValue}`);
-                    console.log(`  - Actual type: ${typeof actualValue}`);
                     
                     if (typeof actualValue === typeof expectedValue) {
                         if (typeof actualValue === 'object' && actualValue !== null && expectedValue !== null) {
                             // Deep comparison for object types
                             verified = JSON.stringify(actualValue) === JSON.stringify(expectedValue);
-                            console.log(`  - Object comparison (JSON): ${verified}`);
                         } else {
                             // Direct comparison for primitive types
                             verified = actualValue === expectedValue;
-                            console.log(`  - Direct comparison: ${verified}`);
                         }
                     } else {
                         // Special handling when types mismatch (such as number and string)
                         const stringMatch = String(actualValue) === String(expectedValue);
                         const numberMatch = Number(actualValue) === Number(expectedValue);
                         verified = stringMatch || numberMatch;
-                        console.log(`  - String match: ${stringMatch}`);
-                        console.log(`  - Number match: ${numberMatch}`);
-                        console.log(`  - Type mismatch verified: ${verified}`);
                     }
                 }
                 
-                console.log(`[verifyPropertyChange] Final verification result: ${verified}`);
-                console.log(`[verifyPropertyChange] Final actualValue:`, JSON.stringify(actualValue));
                 
                 const result = {
                     verified,
@@ -2252,17 +2218,14 @@ export class ComponentTools implements ToolExecutor {
                     }
                 };
                 
-                console.log(`[verifyPropertyChange] Returning result:`, JSON.stringify(result, null, 2));
                 return result;
             } else {
-                console.log(`[verifyPropertyChange] ComponentInfo failed or no data:`, componentInfo);
             }
         } catch (error) {
             console.error('[verifyPropertyChange] Verification failed with error:', error);
             console.error('[verifyPropertyChange] Error stack:', error instanceof Error ? error.stack : 'No stack trace');
         }
         
-        console.log(`[verifyPropertyChange] Returning fallback result`);
         return {
             verified: false,
             actualValue: undefined,
@@ -2421,7 +2384,6 @@ export class ComponentTools implements ToolExecutor {
                     : [];
             }
 
-            console.log(`Current clickEvents count: ${currentClickEvents.length}, operation: ${operation}`);
 
             const previousEventCount = currentClickEvents.length;
             let updatedClickEvents: any[] = [];
@@ -2477,9 +2439,7 @@ export class ComponentTools implements ToolExecutor {
                         // 3. Verify if handler method exists
                         if (handlerName !== undefined && nodeToVerify && compToVerify) {
                             try {
-                                console.log(`Verifying handler '${handlerName}' on node ${nodeToVerify}, component ${compToVerify}`);
                                 const componentFunctions = await Editor.Message.request('scene', 'query-component-function-of-node', nodeToVerify);
-                                console.log('Component functions for modify:', componentFunctions);
 
                                 let handlerFound = false;
                                 if (componentFunctions && Array.isArray(componentFunctions)) {
@@ -2555,9 +2515,7 @@ export class ComponentTools implements ToolExecutor {
                     // Verify whether handler method exists in target component
                     if (handlerName) {
                         try {
-                            console.log(`Querying component functions for node: ${targetNodeUuid}`);
                             const componentFunctions = await Editor.Message.request('scene', 'query-component-function-of-node', targetNodeUuid);
-                            console.log('Component functions result:', componentFunctions);
 
                             // Check if returned function list contains specified handler
                             let handlerFound = false;
@@ -2771,8 +2729,6 @@ export class ComponentTools implements ToolExecutor {
                 return { success: false, error: 'Button component index not found' };
             }
 
-            console.log(`Setting clickEvents for Button at index ${buttonIndex}, operation: ${operation}`);
-            console.log(`Previous event count: ${previousEventCount}, New event count: ${updatedClickEvents.length}`);
 
             // Use correct editor API format, based on engine source code analysis results
             try {
@@ -2785,7 +2741,6 @@ export class ComponentTools implements ToolExecutor {
                         value: updatedClickEvents
                     }
                 });
-                console.log('set-property result:', result);
 
                 // Wait a short time for Editor to complete update
                 await new Promise(r => setTimeout(r, 300));
@@ -2816,7 +2771,6 @@ export class ComponentTools implements ToolExecutor {
                 }
 
                 const verifiedEventCount = verifiedClickEvents.length;
-                console.log(`Verification - Expected event count: ${updatedClickEvents.length}, Actual event count: ${verifiedEventCount}`);
 
                 // Verify if event count is correct
                 let verificationSuccess = false;
@@ -2837,19 +2791,15 @@ export class ComponentTools implements ToolExecutor {
                             const modifiedEvent = verifiedClickEvents[eventIndex];
                             if (targetNodeUuid !== undefined && modifiedEvent.value.target.value.uuid !== targetNodeUuid) {
                                 verificationSuccess = false;
-                                console.log(`Modify verification failed: target UUID mismatch`);
                             }
                             if (componentName !== undefined && modifiedEvent.value._componentId.value !== componentName) {
                                 verificationSuccess = false;
-                                console.log(`Modify verification failed: component name mismatch`);
                             }
                             if (handlerName !== undefined && modifiedEvent.value.handler.value !== handlerName) {
                                 verificationSuccess = false;
-                                console.log(`Modify verification failed: handler name mismatch`);
                             }
                             if (customEventData !== undefined && modifiedEvent.value.customEventData.value !== customEventData) {
                                 verificationSuccess = false;
-                                console.log(`Modify verification failed: custom data mismatch`);
                             }
                         }
                         break;

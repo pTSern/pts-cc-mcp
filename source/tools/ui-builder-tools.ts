@@ -1,6 +1,6 @@
 import { ToolDefinition, ToolResponse, ToolExecutor } from '../types';
 import { AssetResolver } from '../utils/asset-resolver';
-import { compTypeOf, findCompIndexes } from '../utils/dump-utils';
+import { compTypeOf, findCompIndexes, walkNodeTree } from '../utils/dump-utils';
 import { HeadlessEditTools, HeadlessChainOp } from './headless-edit-tools';
 
 declare const Editor: any;
@@ -340,32 +340,27 @@ export class UIBuilderTools implements ToolExecutor {
      * Resolve the parent: nothing / "Canvas" → the scene's Canvas, otherwise a UUID, a full path or a unique name.
      * A parent that cannot be found is an error (the editor would otherwise put the tree at the scene root).
      */
-    private async resolveParentUuid(parentQuery?: string): Promise<{ uuid: string } | { error: string }> {
+    private async resolveParentUuid(parentQuery?: string): Promise<{ uuid: string; path: string } | { error: string }> {
         const tree: any = await Editor.Message.request('scene', 'query-node-tree');
         if (!tree) return { error: 'No scene is open' };
 
         const all: Array<{ uuid: string; name: string; path: string }> = [];
-        const walk = (node: any, parentPath: string, isRoot: boolean) => {
-            const nodePath = isRoot ? '' : (parentPath ? `${parentPath}/${node.name}` : node.name);
-            if (!isRoot) all.push({ uuid: node.uuid, name: node.name, path: nodePath });
-            for (const child of node.children || []) walk(child, nodePath, false);
-        };
-        walk(tree, '', true);
+        walkNodeTree(tree, (node, nodePath) => all.push({ uuid: node.uuid, name: node.name, path: nodePath }));
 
         const query = String(parentQuery ?? '').trim().replace(/^[/]+|[/]+$/g, '');
         if (!query || query === 'Canvas') {
             const canvas = all.find(n => n.path === 'Canvas') || all.find(n => n.name === 'Canvas');
-            if (canvas) return { uuid: canvas.uuid };
-            if (!query) return { uuid: tree.uuid };
+            if (canvas) return { uuid: canvas.uuid, path: canvas.path };
+            if (!query) return { uuid: tree.uuid, path: '' };
             return { error: 'The scene has no node named "Canvas". Pass parent (a UUID or a path).' };
         }
         const byUuid = all.find(n => n.uuid === query);
-        if (byUuid) return { uuid: byUuid.uuid };
-        if (tree.uuid === query) return { uuid: tree.uuid };
+        if (byUuid) return { uuid: byUuid.uuid, path: byUuid.path };
+        if (tree.uuid === query) return { uuid: tree.uuid, path: '' };
         const byPath = all.filter(n => n.path === query);
-        if (byPath.length === 1) return { uuid: byPath[0].uuid };
+        if (byPath.length === 1) return { uuid: byPath[0].uuid, path: byPath[0].path };
         const byName = all.filter(n => n.name === query);
-        if (byPath.length === 0 && byName.length === 1) return { uuid: byName[0].uuid };
+        if (byPath.length === 0 && byName.length === 1) return { uuid: byName[0].uuid, path: byName[0].path };
         const many = byPath.length > 1 ? byPath : byName;
         if (many.length > 1) {
             return { error: `Parent "${query}" is ambiguous (${many.length} nodes). Use a UUID: ${many.map(n => n.uuid).join(', ')}` };
@@ -389,7 +384,7 @@ export class UIBuilderTools implements ToolExecutor {
             const parent = await this.resolveParentUuid(args?.parent);
             if ('error' in parent) return { success: false, error: parent.error };
 
-            rootUuid = await this.instantiateNodeRecursive(tree, parent.uuid, '', createdNodes, problems);
+            rootUuid = await this.instantiateNodeRecursive(tree, parent.uuid, parent.path, createdNodes, problems);
             if (typeof args?.afterBuild === 'function') {
                 await args.afterBuild(createdNodes, problems);
             }

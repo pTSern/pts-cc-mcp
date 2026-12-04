@@ -9,7 +9,7 @@
         "preinstall": "node ./scripts/preinstall.js",
         "build": "tsc",
         "watch": "tsc -w",
-        "test": "node test/schema.test.js && node test/action-matrix.test.js && node test/headless.test.js && node test/repair.test.js",
+        "test": "node test/schema.test.js && node test/action-matrix.test.js && node test/runtime.test.js && node test/node-guards.test.js && node test/headless.test.js && node test/repair.test.js",
         "test:hub": "node scripts/test-hub-e2e.js"
     },
     "description": "i18n:pts-cc-mcp.description",

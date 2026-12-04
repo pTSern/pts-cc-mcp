@@ -566,29 +566,62 @@ export class KnowledgeTools implements ToolExecutor {
                 }
             } else {
                 const existing = fs.readFileSync(docPath, 'utf8');
-                if (existing.includes('pts-cc-mcp') || existing.includes('scene_manage')) {
+                // The MCP section is the block from its heading to the next heading of the same level (or the end).
+                // Only that block is replaced: everything the user wrote around it stays as it is.
+                const HEADING = '## 🛠️ Cocos Creator MCP Integration (pts-cc-mcp)';
+                const lines = existing.split(/\r?\n/);
+                const start = lines.findIndex(line => line.trim() === HEADING);
+                let updated: string;
+                let action: string;
+                if (start >= 0) {
+                    let end = lines.length;
+                    for (let i = start + 1; i < lines.length; i++) {
+                        if (/^## (?!#)/.test(lines[i])) {
+                            end = i;
+                            break;
+                        }
+                    }
+                    const before = lines.slice(0, start).join('\n');
+                    const after = lines.slice(end).join('\n');
+                    // `before` holds whole lines without the line break of its last line
+                    updated = `${before === '' ? '' : `${before}\n`}${snippet.trimEnd()}\n${after ? `\n${after}` : ''}`;
+                    action = 'updated';
+                } else if (existing.includes('pts-cc-mcp') || existing.includes('scene_manage')) {
                     return {
                         success: true,
-                        message: 'AGENTS.md already contains pts-cc-mcp tool documentation.',
+                        message: 'AGENTS.md mentions pts-cc-mcp but has no generated MCP section (heading not found): it was left untouched.',
+                        data: { path: docPath, action: 'left_untouched', expectedHeading: HEADING }
+                    };
+                } else {
+                    updated = existing.trimEnd() + '\n\n---\n\n' + snippet + '\n';
+                    action = 'appended';
+                }
+                // The self-check sentence used to name a tool count that went stale
+                updated = updated.split('(all 18 Unified Intent APIs, parameters, and workflows)')
+                    .join('(the Unified Intent API table, parameters, and workflows)');
+
+                if (updated === existing) {
+                    return {
+                        success: true,
+                        message: 'AGENTS.md already has the current pts-cc-mcp tool documentation.',
                         data: { path: docPath, action: 'already_up_to_date' }
                     };
                 }
-
                 if (autoWrite) {
-                    const updated = existing.trimEnd() + '\n\n---\n\n' + snippet + '\n';
                     fs.writeFileSync(docPath, updated, 'utf8');
                     return {
                         success: true,
-                        message: `Appended pts-cc-mcp tool specification to existing AGENTS.md at ${docPath}`,
-                        data: { path: docPath, action: 'appended' }
-                    };
-                } else {
-                    return {
-                        success: true,
-                        message: 'AGENTS.md is missing MCP documentation. Here is the snippet to append.',
-                        data: { path: docPath, snippetToAppend: snippet }
+                        message: action === 'updated'
+                            ? `Replaced the pts-cc-mcp section of AGENTS.md with the current tool documentation (${docPath})`
+                            : `Appended pts-cc-mcp tool specification to existing AGENTS.md at ${docPath}`,
+                        data: { path: docPath, action }
                     };
                 }
+                return {
+                    success: true,
+                    message: 'AGENTS.md is out of date. Here is the current MCP section.',
+                    data: { path: docPath, action: `would_be_${action}`, snippet }
+                };
             }
         } catch (e: any) {
             return { success: false, error: `Failed to sync AGENTS.md: ${e.message}` };

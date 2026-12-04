@@ -16,10 +16,12 @@ import {
     getHubLockPath,
     getHubPipePath,
     getHubRegistryPath,
+    HUB_FEATURE_SHUTDOWN_IF_IDLE,
     HUB_PROTOCOL_VERSION,
     HUB_TOKEN_HEADER,
     HubRegisteredMessage,
     HubRpcRequestMessage,
+    HubShutdownResultMessage,
     HubToEditorMessage,
     sanitizeProjectId
 } from './protocol';
@@ -56,6 +58,8 @@ export interface EditorHubState {
     hubVersion: string;
     /** Set when the running Hub was started from other code than this editor's extension (restart the Hub). */
     hubVersionWarning: string | null;
+    /** With a warning above: why that Hub was not replaced automatically. */
+    hubReplaceRefusal: string | null;
     assignedProjectId: string;
     requestedProjectId: string;
     projectPath: string;
@@ -69,6 +73,11 @@ const SPAWN_LOCK_STALE_MS = 8_000;
 const CONNECT_TIMEOUT_MS = 6_000;
 const CONNECT_RETRY_INTERVAL_MS = 120;
 const MAX_CONSECUTIVE_SPAWN_FAILURES = 4;
+// Stale Hub replacement: how long to wait for the Hub's answer, for its process to exit,
+// and for a spawn lock left by an earlier start to be released
+const SHUTDOWN_REPLY_TIMEOUT_MS = 3_000;
+const HUB_EXIT_TIMEOUT_MS = 3_000;
+const SPAWN_LOCK_WAIT_MS = 2_000;
 
 export class EditorHubClient {
     private config: EditorHubClientConfig;
@@ -83,6 +92,12 @@ export class EditorHubClient {
     private consecutiveSpawnFailures: number = 0;
     private cachedControlToken: string = '';
     private cachedControlTokenHubPid: number = 0;
+    // Abilities advertised by the Hub this editor is registered with
+    private hubFeatures: string[] = [];
+    // A stale Hub is replaced at most once per editor start (= per instance): no restart loop
+    private staleHubReplaced: boolean = false;
+    private replacingHub: boolean = false;
+    private pendingShutdownReply: ((msg: HubShutdownResultMessage) => void) | null = null;
 
     private state: EditorHubState;
 
@@ -103,6 +118,7 @@ export class EditorHubClient {
             hubPort: this.config.port,
             hubVersion: '',
             hubVersionWarning: null,
+            hubReplaceRefusal: null,
             assignedProjectId: slug,
             requestedProjectId: slug,
             projectPath: this.config.projectPath,
@@ -178,6 +194,7 @@ export class EditorHubClient {
         this.state.connected = false;
         this.state.connecting = false;
         this.state.hubVersionWarning = null;
+        this.state.hubReplaceRefusal = null;
     }
 
     public async reconnectNow(): Promise<void> {
@@ -276,6 +293,152 @@ export class EditorHubClient {
     }
 
     private async performConnect(gen: number): Promise<void> {
+        await this.connectAndRegister(gen);
+        if (this.isStaleAttempt(gen) || !this.state.connected) return;
+
+        // The Hub runs other code than this editor's extension: have it replaced, provided the Hub
+        // itself confirms that nobody else is using it. Otherwise only the warning remains.
+        if (this.state.hubVersionWarning) {
+            const replaced = await this.replaceStaleHub(gen);
+            if (this.isStaleAttempt(gen)) return;
+            if (replaced) {
+                await this.connectAndRegister(gen);
+                if (this.isStaleAttempt(gen)) return;
+                if (this.state.connected && this.state.hubVersionWarning) {
+                    this.state.hubReplaceRefusal = 'a stale Hub was already replaced once since this editor started';
+                }
+            }
+            if (!this.state.connected) {
+                // The Hub went away meanwhile (not on this editor's request): normal retry
+                this.scheduleReconnect();
+                return;
+            }
+        }
+
+        console.log(
+            `[MCPHubClient] ✅ Connected to ${this.config.engineFamily} Hub (PID ${this.state.hubPid}, :${this.state.hubPort}) as '${this.state.assignedProjectId}' -> ${this.state.scopedUrl}`
+        );
+        if (this.state.hubVersionWarning) {
+            const why = this.state.hubReplaceRefusal ? ` Not replaced automatically: ${this.state.hubReplaceRefusal}.` : '';
+            console.warn(`[MCPHubClient] ⚠️ ${this.state.hubVersionWarning}${why}`);
+        }
+    }
+
+    /**
+     * Ask a stale Hub to exit so that the next connect starts one from this editor's own code.
+     * Returns true only when the Hub agreed and is gone. The Hub takes the decision itself, in the
+     * same step as its shutdown (see `hub_shutdown_if_idle`): it refuses while another editor, an
+     * MCP client session or any request is using it, and then nothing is restarted.
+     */
+    private async replaceStaleHub(gen: number): Promise<boolean> {
+        const conn = this.conn;
+        const staleHubPid = this.state.hubPid;
+        if (!conn || conn.isClosed()) return false;
+
+        if (this.staleHubReplaced) {
+            this.state.hubReplaceRefusal = 'a stale Hub was already replaced once since this editor started';
+            return false;
+        }
+        if (!this.hubFeatures.includes(HUB_FEATURE_SHUTDOWN_IF_IDLE)) {
+            // Such a Hub only knows the unconditional `hub_shutdown`, which would cut off its other users
+            this.state.hubReplaceRefusal = 'this Hub is too old to check by itself that nobody else is using it';
+            return false;
+        }
+
+        this.replacingHub = true;
+        try {
+            const reply = await this.requestHubShutdownIfIdle(conn);
+            if (!reply.accepted) {
+                this.state.hubReplaceRefusal = reply.reason;
+                return false;
+            }
+
+            this.staleHubReplaced = true;
+            console.log(`[MCPHubClient] ♻️ Stale Hub (PID ${staleHubPid}) made way; starting a Hub from this editor's code`);
+            await this.waitForConnClosed(conn, HUB_EXIT_TIMEOUT_MS);
+            await this.waitForHubExit(staleHubPid, HUB_EXIT_TIMEOUT_MS);
+            await this.waitForSpawnLockClear(SPAWN_LOCK_WAIT_MS);
+            return !this.isStaleAttempt(gen);
+        } finally {
+            this.replacingHub = false;
+        }
+    }
+
+    private requestHubShutdownIfIdle(
+        conn: NdjsonConnection<HubToEditorMessage, EditorToHubMessage>
+    ): Promise<{ accepted: boolean; reason: string }> {
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (accepted: boolean, reason: string) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                this.pendingShutdownReply = null;
+                resolve({ accepted, reason });
+            };
+            const timer = setTimeout(() => finish(false, 'the Hub did not answer the request'), SHUTDOWN_REPLY_TIMEOUT_MS);
+            this.pendingShutdownReply = (msg) => finish(msg.accepted === true, msg.reason || 'refused by the Hub');
+            conn.onClose(() => finish(false, 'the Hub connection closed before it answered'));
+
+            const sent = conn.send({
+                type: 'hub_shutdown_if_idle',
+                reason: `editor '${this.state.assignedProjectId}' has other hub code`
+            });
+            if (!sent) finish(false, 'could not write to the Hub pipe');
+        });
+    }
+
+    private waitForConnClosed(
+        conn: NdjsonConnection<HubToEditorMessage, EditorToHubMessage>,
+        timeoutMs: number
+    ): Promise<void> {
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => conn.destroy(), timeoutMs);
+            conn.onClose(() => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+
+    /** Wait until the Hub process is gone: only then are its pipe name and port free again. */
+    private async waitForHubExit(hubPid: number, timeoutMs: number): Promise<void> {
+        if (!hubPid) {
+            await this.delay(350);
+            return;
+        }
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline && this.isProcessAlive(hubPid)) {
+            await this.delay(25);
+        }
+    }
+
+    private isProcessAlive(pid: number): boolean {
+        try {
+            process.kill(pid, 0);
+            return true;
+        } catch (err: any) {
+            return Boolean(err && err.code === 'EPERM');
+        }
+    }
+
+    /**
+     * A spawn lock younger than its release delay makes ensureHubSpawned() assume that somebody
+     * else is starting a Hub. After a replacement it may just be left over from the Hub that exited.
+     */
+    private async waitForSpawnLockClear(timeoutMs: number): Promise<void> {
+        const lockPath = getHubLockPath(this.config.engineFamily, this.config.port);
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline && fs.existsSync(lockPath)) {
+            await this.delay(50);
+        }
+    }
+
+    /**
+     * Connect to the Hub pipe (starting a Hub when none is running) and register this editor.
+     * Returns without registering when the attempt was cancelled meanwhile.
+     */
+    private async connectAndRegister(gen: number): Promise<void> {
         const pipePath = getHubPipePath(this.config.engineFamily, this.config.port);
 
         // Fast path: Hub Daemon is already running
@@ -384,6 +547,8 @@ export class EditorHubClient {
                         this.state.hubPort = msg.hubPort;
                         this.state.hubVersion = msg.hubVersion;
                         this.state.hubVersionWarning = this.detectStaleHub(msg, ownHubBuildId);
+                        this.state.hubReplaceRefusal = null;
+                        this.hubFeatures = Array.isArray(msg.features) ? msg.features : [];
                         this.state.assignedProjectId = msg.assignedProjectId;
                         this.state.baseUrl = msg.baseUrl;
                         this.state.scopedUrl = msg.scopedUrl;
@@ -403,7 +568,8 @@ export class EditorHubClient {
                     if (this.conn === conn) {
                         this.conn = null;
                         this.state.connected = false;
-                        if (!this.isStaleAttempt(gen)) {
+                        // While a stale Hub is being replaced, performConnect() reconnects by itself
+                        if (!this.isStaleAttempt(gen) && !this.replacingHub) {
                             this.scheduleReconnect();
                         }
                     }
@@ -441,13 +607,6 @@ export class EditorHubClient {
             }
             throw regErr;
         }
-
-        console.log(
-            `[MCPHubClient] ✅ Connected to ${this.config.engineFamily} Hub (PID ${this.state.hubPid}, :${this.state.hubPort}) as '${this.state.assignedProjectId}' -> ${this.state.scopedUrl}`
-        );
-        if (this.state.hubVersionWarning) {
-            console.warn(`[MCPHubClient] ⚠️ ${this.state.hubVersionWarning}`);
-        }
     }
 
     private handleHubMessage(
@@ -465,6 +624,9 @@ export class EditorHubClient {
                 break;
             case 'hub_closing':
                 this.state.hubRunning = false;
+                break;
+            case 'hub_shutdown_result':
+                if (this.pendingShutdownReply) this.pendingShutdownReply(msg);
                 break;
             case 'rpc_req':
                 this.handleRpcRequest(conn, msg).catch(() => {});
